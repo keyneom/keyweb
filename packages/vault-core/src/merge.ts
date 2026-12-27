@@ -10,12 +10,14 @@ import {
   capHistory,
   fieldsOf,
   historyOf,
+  isEmptied,
   itemsOf,
   keyringsOf,
   pickReg,
   reg,
+  withoutForgotten,
 } from "./model.js";
-import { HLC_ZERO } from "./hlc.js";
+import { HLC_ZERO, type Hlc } from "./hlc.js";
 
 /**
  * Superseded values from both sides.
@@ -62,13 +64,28 @@ function mergeItem(a: ItemRecord, b: ItemRecord): ItemRecord {
       ]);
     }
   }
-  return {
+  const forgotten: Record<ItemField, Hlc> = { ...a.forgotten };
+  for (const [name, ts] of Object.entries(b.forgotten ?? {})) {
+    if ((forgotten[name] ?? "") < ts) forgotten[name] = ts;
+  }
+  const merged = withoutForgotten({
     id: a.id,
     keyring: pickReg(a.keyring, b.keyring) ?? a.keyring,
     deleted: pickReg(a.deleted, b.deleted) ?? a.deleted,
     fields,
     history,
-  };
+    ...(Object.keys(forgotten).length > 0 ? { forgotten } : {}),
+  });
+  /*
+   * A purge has to survive meeting a device that has not heard about it.
+   *
+   * That device still holds the password, so its copy loses to the blanks and
+   * was archived above as a superseded value like any other. The next thing it
+   * published then carried the password straight back into the file it had been
+   * taken out of, in the history, for everybody on that keyring to read. A
+   * file's bytes came back the same way.
+   */
+  return isEmptied(merged) ? { ...merged, history: [] } : merged;
 }
 
 function mergeKeyring(a: KeyringRecord, b: KeyringRecord): KeyringRecord {
@@ -102,6 +119,10 @@ function mergeKeyring(a: KeyringRecord, b: KeyringRecord): KeyringRecord {
  */
 /** The shape every reader expects, from the shape the wire is allowed to send. */
 function normalise(item: ItemRecord): ItemRecord {
+  // Same rule as a merge: a purged record keeps nothing, whoever wrote it.
+  if (isEmptied(item) && historyOf(item).length > 0) {
+    return { ...item, fields: fieldsOf(item), history: [] };
+  }
   if (item.fields !== undefined && item.history !== undefined) return item;
   return { ...item, fields: fieldsOf(item), history: historyOf(item) };
 }

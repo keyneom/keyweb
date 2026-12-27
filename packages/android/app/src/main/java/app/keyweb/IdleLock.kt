@@ -52,5 +52,8 @@ class IdleClock(private val now: () -> Long) {
         last = now()
     }
 
-    fun expired(after: LockAfter): Boolean = now() - last >= after.millis
+    fun expired(after: LockAfter): Boolean = left(after) == 0L
+
+    /** How long until [after] has passed untouched. Zero once it has. */
+    fun left(after: LockAfter): Long = (last + after.millis - now()).coerceAtLeast(0)
 }

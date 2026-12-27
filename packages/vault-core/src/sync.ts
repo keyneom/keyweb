@@ -1,8 +1,11 @@
 import type { Clock, Hlc } from "./hlc.js";
-import { HLC_ZERO } from "./hlc.js";
+import { encodeHlc, HLC_ZERO } from "./hlc.js";
 import { mergeVaults } from "./merge.js";
 import type { ItemField, ItemRecord, VaultState } from "./model.js";
 import {
+  deletedItems,
+  isEmptied,
+  itemField,
   attachmentField,
   attachmentsOf,
   BLOB_KIND,
@@ -12,8 +15,12 @@ import {
   emptyVault,
   fieldsOf,
   fingerprint,
+  historyOf,
   itemsOf,
   liveItems,
+  liveKeyrings,
+  remembersForgotten,
+  remembersPurged,
   keyringsOf,
 } from "./model.js";
 import type { VaultOp } from "./ops.js";
@@ -22,6 +29,7 @@ import type { RemoteVaultStore, VaultStorage } from "./storage.js";
 import { VAULT_DOCUMENT } from "./storage.js";
 import {
   boundDatasets,
+  deletedDatasets,
   composeVault,
   datasetForItem,
   extractDataset,
@@ -29,6 +37,9 @@ import {
 } from "./datasets.js";
 import { BackupUnreadableError,
   RemoteUnavailableError, VersionConflictError } from "./storage.js";
+
+const FIRST_KEYRING = "personal";
+const FIRST_KEYRING_TS = encodeHlc({ wall: 1, counter: 0, node: "first" });
 
 export type SyncOutcome =
   | { status: "published"; version: string; pending: number }
@@ -69,6 +80,52 @@ export function maxHlc(state: VaultState): Hlc {
   return max;
 }
 
+/** A password with a file attached, and where that password lives. */
+type FileReference = { itemId: string; keyringId: string; documentId: string };
+
+function addTo(sets: Map<string, Set<string>>, key: string, value: string): void {
+  const known = sets.get(key);
+  if (known) known.add(value);
+  else sets.set(key, new Set([value]));
+}
+
+/** Fields a save names, on top of the ones it leaves alone. */
+function over(
+  current: Record<ItemField, string | undefined>,
+  saved: Record<ItemField, string | undefined>,
+): Record<ItemField, string | undefined> {
+  const fields = { ...current };
+  for (const [field, value] of Object.entries(saved)) {
+    if (value !== undefined) fields[field] = value;
+  }
+  return fields;
+}
+
+/** An operation, and the document it has to be written to. */
+type Targeted = { documentId: string; op: VaultOp };
+
+/** Every document as it was read, and what they add up to. */
+type View = {
+  vault: VaultState;
+  datasets: Map<string, VaultState>;
+  composed: VaultState;
+};
+
+/** True when this record still has a file's bytes, not just its name. */
+function holdsFile(item: ItemRecord | undefined): boolean {
+  return item !== undefined && !item.deleted.value && Boolean(itemField(item, "secret:data"));
+}
+
+/** A deleted password, and enough about it to say what it was. */
+export type DeletedItem = {
+  item: ItemRecord;
+  /** The keyring it was on, which may have been deleted too. */
+  keyringId: string;
+  /** The document that still has what was in it. */
+  documentId: string;
+  deletedAt: Hlc;
+};
+
 export type VaultSyncOptions = {
   storage: VaultStorage;
   remote: RemoteVaultStore;
@@ -84,8 +141,43 @@ export type VaultSyncOptions = {
   clock: Clock;
   /** How many times to re-merge and retry when another device wins the race. */
   maxConflictRetries?: number;
+  /**
+   * Can anybody else read this keyring?
+   *
+   * Decides whether a password's earlier values go with it when it moves.
+   * They should follow it between keyrings of your own, and should not be
+   * handed to people who were never shown them. Assumed shared when not said:
+   * losing an old password is a pity, and showing one cannot be taken back.
+   */
+  isShared?: (keyringId: string) => boolean;
+  /**
+   * Is this person the only one who can open this document?
+   *
+   * Asked before a deleted keyring's deletions are sent to its file. If
+   * somebody else uses it, sending them would delete the passwords for that
+   * person too. Has to come from the file itself, not from what this device
+   * remembers, and nothing is sent when it isn't answered.
+   */
+  aloneOn?: (documentId: string) => Promise<boolean>;
   newId?: () => string;
   now?: () => string;
+};
+
+/** A file made ready to go on a password. */
+export type AttachedFile = {
+  blobId: string;
+  name: string;
+  type: string;
+  /** The bytes, as base64. */
+  data: string;
+  /**
+   * The file's real size, not the length of its base64.
+   *
+   * Base64 is a third larger and rounds, so deriving the size from it told
+   * somebody their 395-byte file was 396 bytes. A number on screen that is
+   * almost right is worse than one that is obviously derived.
+   */
+  bytes: number;
 };
 
 /**
@@ -115,6 +207,10 @@ export class VaultSync {
   readonly #remoteFor: (documentId: string) => RemoteVaultStore | null;
   readonly #clock: Clock;
   readonly #maxConflictRetries: number;
+  readonly #isShared: (keyringId: string) => boolean;
+  readonly #aloneOn: (documentId: string) => Promise<boolean>;
+  /** Documents of deleted keyrings, and whether only this person has them. */
+  readonly #alone = new Map<string, boolean>();
   readonly #newId: () => string;
   readonly #now: () => string;
 
@@ -132,6 +228,8 @@ export class VaultSync {
       ((documentId) => (documentId === VAULT_DOCUMENT ? options.remote : null));
     this.#clock = options.clock;
     this.#maxConflictRetries = options.maxConflictRetries ?? 5;
+    this.#isShared = options.isShared ?? (() => true);
+    this.#aloneOn = options.aloneOn ?? (async () => false);
     this.#newId = options.newId ?? (() => crypto.randomUUID());
     this.#now = options.now ?? (() => new Date().toISOString());
   }
@@ -219,39 +317,77 @@ export class VaultSync {
    */
   async commitAll(ops: readonly VaultOp[]): Promise<VaultState> {
     if (ops.length === 0) return this.state();
-
-    // Every document is read once, here, and the result is composed from what
-    // this produces rather than read back afterwards. Each read is a decrypt
-    // of a whole document, so re-reading to answer "what does it look like
-    // now" would double the cost of every edit.
-    const vault = await this.#storage.readState();
-    const datasets = await this.#readDatasets(vault);
+    const view = await this.#view();
 
     // Routed against the composed view, because deciding where an edit goes
     // needs to know which keyring an item is currently on, and for an item in
     // a shared keyring that fact lives in the dataset rather than the vault.
-    const composed = datasets.size === 0 ? vault : composeVault(vault, datasets);
+    const { staying, copies, removals } = this.#relocateSaves(view, ops);
+    return this.#commitView(
+      view,
+      [
+        ...staying.map((op) => ({ documentId: this.#documentFor(op, view), op })),
+        ...copies,
+      ],
+      removals,
+    );
+  }
+
+  /**
+   * Every document, read once, and the vault they add up to.
+   *
+   * Once, because each read is a decrypt of a whole document. A write composes
+   * its answer from what it produced rather than reading it back.
+   */
+  async #view(): Promise<View> {
+    const vault = await this.#storage.readState();
+    const datasets = await this.#readDatasets(vault);
+    return {
+      vault,
+      datasets,
+      composed: datasets.size === 0 ? vault : composeVault(vault, datasets),
+    };
+  }
+
+  #document(view: View, documentId: string): VaultState {
+    return documentId === VAULT_DOCUMENT
+      ? view.vault
+      : (view.datasets.get(documentId) ?? emptyVault());
+  }
+
+  /**
+   * Write additions, then removals.
+   *
+   * That order is the only thing standing between a crash and a lost password.
+   * Something that moves between documents is a copy in the one it arrives at
+   * and a tombstone in the one it left. Stopping after the copy leaves it in
+   * both, and the later copy is the one shown. Stopping after a tombstone
+   * would have destroyed the only copy there was.
+   *
+   * Within each half the vault still goes last, so a binding never points at a
+   * document that has not been written.
+   */
+  async #commitView(
+    view: View,
+    additions: readonly Targeted[],
+    removals: readonly Targeted[],
+  ): Promise<VaultState> {
+    await this.#write(view, additions);
+    await this.#write(view, removals);
+    await this.#storage.writeClock(this.#clock.snapshot());
+    await this.#refreshPending();
+    return view.datasets.size === 0 ? view.vault : composeVault(view.vault, view.datasets);
+  }
+
+  /** One write per document, however many operations it is getting. */
+  async #write(view: View, targeted: readonly Targeted[]): Promise<void> {
     const byDocument = new Map<string, VaultOp[]>();
-    for (const op of ops) {
-      const documentId = this.#documentFor(op, composed);
+    for (const { documentId, op } of targeted) {
       const group = byDocument.get(documentId);
       if (group) group.push(op);
       else byDocument.set(documentId, [op]);
     }
 
-    // The vault is written **last**, and that order is the only thing standing
-    // between a crash and a lost password.
-    //
-    // An edit that moves a password between documents is a tombstone in the
-    // one it left and a copy in the one it arrived at. Writing the tombstone
-    // first and then failing would destroy the only copy. Writing the copy
-    // first and then failing leaves the password in both places, which the
-    // merge resolves the moment either document is read again.
-    //
-    // The cost of this order is that a dataset can briefly be a document the
-    // vault does not yet point at. That is recoverable by repeating the
-    // operation; the other way round is not recoverable by anything.
-    let nextVault = vault;
     const order = [...byDocument.keys()].sort().reverse();
     for (const documentId of order) {
       const group = byDocument.get(documentId)!;
@@ -260,23 +396,19 @@ export class VaultSync {
       // under the id that document already uses. The composed view speaks the
       // local id; the file must not, or the owner's copy of the keyring would
       // gain a second one and this device's private id would leak into it.
-      const writing = isVault ? group : group.map((op) => this.#forDataset(op, vault));
-      let after = isVault ? vault : (datasets.get(documentId) ?? emptyVault());
+      const writing = isVault ? group : group.map((op) => this.#forDataset(op, view.vault));
+      let after = this.#document(view, documentId);
       for (const op of writing) after = applyOp(after, op);
 
-      if (writing.length === 1 && isVault) {
-        await this.#storage.commit(writing[0]!, after);
-      } else {
-        await this.#storage.commitAll(writing, after, documentId);
-      }
+      // What was stored, which has in it anything else that landed meanwhile.
+      const stored =
+        writing.length === 1 && isVault
+          ? await this.#storage.commit(writing[0]!, after)
+          : await this.#storage.commitAll(writing, after, documentId);
 
-      if (isVault) nextVault = after;
-      else datasets.set(documentId, after);
+      if (isVault) view.vault = stored;
+      else view.datasets.set(documentId, stored);
     }
-
-    await this.#storage.writeClock(this.#clock.snapshot());
-    await this.#refreshPending();
-    return datasets.size === 0 ? nextVault : composeVault(nextVault, datasets);
   }
 
   /**
@@ -306,7 +438,9 @@ export class VaultSync {
    * once, and deleting one of the two must not empty the other.
    */
   async deleteItems(itemIds: readonly string[]): Promise<VaultState> {
-    return this.commitAll(this.#deletionOps(await this.state(), itemIds));
+    const view = await this.#view();
+    const { copies, removals } = this.#deletion(view, itemIds);
+    return this.#commitView(view, copies, removals);
   }
 
   /**
@@ -322,40 +456,162 @@ export class VaultSync {
    * passwords themselves are only tombstoned, because their superseded values
    * are the undo window and a password is small.
    */
-  #deletionOps(composed: VaultState, itemIds: readonly string[]): VaultOp[] {
+  #deletion(
+    view: View,
+    itemIds: readonly string[],
+  ): { copies: Targeted[]; removals: Targeted[] } {
     const doomed = new Set(itemIds);
-
-    // A file referenced by a password that is *not* being deleted survives.
-    // Blobs are content-addressed, so the same file attached twice is stored
-    // once, and deleting one of the two must not empty the other.
-    const orphaned = new Set<string>();
+    const removals: Targeted[] = [];
+    const orphans = new Map<string, Set<string>>();
     for (const itemId of itemIds) {
-      const item = composed.items[itemId];
-      if (!item) continue;
-      for (const { blobId } of attachmentsOf(item)) orphaned.add(blobId);
-      if (isBlobItem(item)) orphaned.add(item.id);
-    }
-    for (const item of liveItems(composed)) {
-      if (doomed.has(item.id)) continue;
-      for (const { blobId } of attachmentsOf(item)) orphaned.delete(blobId);
-    }
-
-    return [
-      ...itemIds
-        .filter((itemId) => !orphaned.has(itemId))
-        .map((itemId) => ({
+      const item = view.composed.items[itemId];
+      const home = this.#homeOf(view, itemId);
+      if (item) {
+        const files = attachmentsOf(item).map(({ blobId }) => blobId);
+        if (isBlobItem(item)) files.push(itemId);
+        for (const blobId of files) addTo(orphans, home, blobId);
+      }
+      if (item && isBlobItem(item)) continue;
+      removals.push({
+        documentId: home,
+        op: {
           kind: "item.delete" as const,
           opId: this.#newId(),
           ts: this.#clock.now(),
           itemId,
-        })),
-      ...[...orphaned].map((blobId) => ({
-        kind: "item.purge" as const,
-        opId: this.#newId(),
-        ts: this.#clock.now(),
-        itemId: blobId,
-      })),
-    ];
+        },
+      });
+    }
+    const files = this.#releaseFiles(view, orphans, doomed);
+    return { copies: files.copies, removals: [...removals, ...files.removals] };
+  }
+
+  /**
+   * The document whose copy of an item is the one on screen.
+   *
+   * Usually its keyring's. The exception is something deleted before its
+   * keyring was given a document: that was never carried across, so the vault
+   * still has it and the vault is where it has to be changed.
+   */
+  #homeOf(view: View, itemId: string): string {
+    const documentId =
+      datasetForItem(view.composed, view.composed.items[itemId]?.keyring.value) ?? VAULT_DOCUMENT;
+    if (
+      documentId !== VAULT_DOCUMENT &&
+      view.datasets.has(documentId) &&
+      !itemsOf(this.#document(view, documentId))[itemId] &&
+      itemsOf(view.vault)[itemId]
+    ) {
+      return VAULT_DOCUMENT;
+    }
+    return documentId;
+  }
+
+  /** Who refers to each file: the password, its keyring, and its document. */
+  #fileReferences(view: View): Map<string, FileReference[]> {
+    const references = new Map<string, FileReference[]>();
+    for (const item of liveItems(view.composed)) {
+      const files = attachmentsOf(item);
+      if (files.length === 0) continue;
+      const reference = {
+        itemId: item.id,
+        keyringId: item.keyring.value,
+        documentId: this.#homeOf(view, item.id),
+      };
+      for (const { blobId } of files) {
+        const known = references.get(blobId);
+        if (known) known.push(reference);
+        else references.set(blobId, [reference]);
+      }
+    }
+    return references;
+  }
+
+  /**
+   * Empty the files these passwords were holding, document by document.
+   *
+   * The question is asked of each document separately. A file is stored once
+   * per document that needs it, and "somebody still has this attached" is only
+   * a reason to keep the copy *they* read. Asking it of the whole vault kept a
+   * scan in a shared keyring after it had been taken off there, because a
+   * private password happened to have the same one.
+   *
+   * Earlier versions could leave a password's file in a document it had moved
+   * out of. If the bytes about to go are the only ones such a password has, it
+   * is given its own copy first.
+   */
+  #releaseFiles(
+    view: View,
+    orphans: ReadonlyMap<string, ReadonlySet<string>>,
+    leaving: ReadonlySet<string>,
+  ): { copies: Targeted[]; removals: Targeted[] } {
+    const copies: Targeted[] = [];
+    const removals: Targeted[] = [];
+    if (orphans.size === 0) return { copies, removals };
+    const references = this.#fileReferences(view);
+    for (const [documentId, blobIds] of orphans) {
+      for (const blobId of blobIds) {
+        const others = (references.get(blobId) ?? []).filter(({ itemId }) => !leaving.has(itemId));
+        if (others.some((other) => other.documentId === documentId)) continue;
+        const held = itemsOf(this.#document(view, documentId))[blobId];
+        if (!held) continue;
+        // Stamped before any copy, so that a version of Keyweb which merges
+        // the two still ends up with the bytes.
+        removals.push({ documentId, op: this.#purge(blobId) });
+        if (!holdsFile(held)) continue;
+        for (const other of others) {
+          if (holdsFile(itemsOf(this.#document(view, other.documentId))[blobId])) continue;
+          copies.push({ documentId: other.documentId, op: this.#copy(held, other.keyringId) });
+        }
+      }
+    }
+    return { copies, removals };
+  }
+
+  /**
+   * Put files back beside the passwords they belong to.
+   *
+   * Moving a password used to leave its files in the keyring it came from,
+   * still readable by everybody on that keyring and unreadable by the people
+   * it had moved to. Those files are still where they were left, so this finds
+   * them. Cheap when there is nothing to do, which is every time but the
+   * first, and it says whether it changed anything.
+   *
+   * Nothing is touched while a document this vault expects has not arrived:
+   * a file that looks unwanted may be what a password in there is using.
+   */
+  async repairFiles(readOnlyKeyrings: ReadonlySet<string> = new Set()): Promise<boolean> {
+    const view = await this.#view();
+    const bound = boundDatasets(view.vault);
+    if (bound.some(({ datasetId }) => !view.datasets.has(datasetId))) return false;
+    const fixed = new Set(
+      bound.filter(({ keyringId }) => readOnlyKeyrings.has(keyringId)).map((b) => b.datasetId),
+    );
+
+    const copies: Targeted[] = [];
+    const removals: Targeted[] = [];
+    for (const [blobId, references] of this.#fileReferences(view)) {
+      const wanted = new Map(references.map((ref) => [ref.documentId, ref.keyringId]));
+      const holding = [VAULT_DOCUMENT, ...view.datasets.keys()].filter((documentId) =>
+        holdsFile(itemsOf(this.#document(view, documentId))[blobId]),
+      );
+      const source = holding[0];
+      if (source === undefined) continue;
+      const missing = [...wanted].filter(([documentId]) => !holding.includes(documentId));
+      // If one of them cannot be given its copy, the stray one is all it has.
+      if (missing.some(([documentId]) => fixed.has(documentId))) continue;
+      for (const documentId of holding) {
+        if (wanted.has(documentId) || fixed.has(documentId)) continue;
+        removals.push({ documentId, op: this.#purge(blobId) });
+      }
+      const held = itemsOf(this.#document(view, source))[blobId]!;
+      for (const [documentId, keyringId] of missing) {
+        copies.push({ documentId, op: this.#copy(held, keyringId) });
+      }
+    }
+    if (copies.length === 0 && removals.length === 0) return false;
+    await this.#commitView(view, copies, removals);
+    return true;
   }
 
   /**
@@ -369,29 +625,140 @@ export class VaultSync {
    * not merely stop showing it here.
    */
   async moveItems(itemIds: readonly string[], keyringId: string): Promise<VaultState> {
-    const vault = await this.#storage.readState();
-    const datasets = await this.#readDatasets(vault);
-    const composed = datasets.size === 0 ? vault : composeVault(vault, datasets);
-    const destination = datasetForItem(composed, keyringId) ?? VAULT_DOCUMENT;
+    const view = await this.#view();
+    const { copies, removals } = this.#relocate(
+      view,
+      itemIds.map((itemId) => ({ itemId, keyringId })),
+    );
+    return this.#commitView(view, copies, removals);
+  }
 
-    const ops: VaultOp[] = [];
-    for (const itemId of itemIds) {
-      const item = composed.items[itemId];
-      if (!item) continue;
-      const source = datasetForItem(composed, item.keyring.value) ?? VAULT_DOCUMENT;
+  /**
+   * Everything it takes to put these passwords on these keyrings.
+   *
+   * Their files are found here rather than asked for. No screen lists a file
+   * beside the passwords, so nobody ever selected one, and every move left
+   * them behind.
+   */
+  #relocate(
+    view: View,
+    moves: readonly {
+      itemId: string;
+      keyringId: string;
+      /** The save that prompted this, whose fields go on top of what is there. */
+      save?: Extract<VaultOp, { kind: "item.put" }>;
+    }[],
+  ): { copies: Targeted[]; removals: Targeted[] } {
+    const orphans = new Map<string, Set<string>>();
+    const steps = moves.flatMap((move) => {
+      const item = view.composed.items[move.itemId];
+      // Moving something deleted would bring it back, since the copy is a save.
+      if (!item || item.deleted.value) return [];
+      const source = this.#homeOf(view, item.id);
+      const destination = datasetForItem(view.composed, move.keyringId) ?? VAULT_DOCUMENT;
+      const files = isBlobItem(item) ? [item.id] : attachmentsOf(item).map((file) => file.blobId);
+      if (source !== destination) for (const blobId of files) addTo(orphans, source, blobId);
+      return [{ ...move, item, source, destination, files }];
+    });
+
+    // Before any copy is stamped. The purge has to be the earlier of the two
+    // for a device still running a version that merges them field by field.
+    const released = this.#releaseFiles(view, orphans, new Set(moves.map((m) => m.itemId)));
+    const copies = [...released.copies];
+    const removals = [...released.removals];
+    const arriving = new Set<string>();
+
+    for (const { itemId, keyringId, save, item, source, destination, files } of steps) {
       if (source === destination) {
-        ops.push({
-          kind: "item.move",
-          opId: this.#newId(),
-          ts: this.#clock.now(),
-          itemId,
-          keyringId,
+        copies.push({
+          documentId: destination,
+          op: {
+            kind: "item.move",
+            opId: this.#newId(),
+            ts: this.#clock.now(),
+            itemId,
+            keyringId,
+          },
         });
-      } else {
-        ops.push(...this.#relocation(item, keyringId));
+      } else if (!isBlobItem(item)) {
+        // Stamped first and written second. See #relocation for the stamp,
+        // and #commitView for the write.
+        removals.push({ documentId: source, op: this.#purge(itemId) });
+        if (!this.#isShared(keyringId)) {
+          for (const op of this.#earlierValues(item, keyringId)) {
+            copies.push({ documentId: destination, op });
+          }
+        }
+        const copy = this.#copy(item, keyringId);
+        copies.push({
+          documentId: destination,
+          op: save ? { ...copy, opId: save.opId, fields: over(copy.fields, save.fields) } : copy,
+        });
+      }
+
+      for (const blobId of files) {
+        const key = `${destination} ${blobId}`;
+        if (arriving.has(key)) continue;
+        const there = itemsOf(this.#document(view, destination))[blobId];
+        if (holdsFile(there) && source !== destination) continue;
+        const held = [this.#document(view, source).items[blobId], view.composed.items[blobId]].find(
+          holdsFile,
+        );
+        if (!held || (source === destination && isBlobItem(item))) continue;
+        arriving.add(key);
+        copies.push({
+          documentId: destination,
+          op:
+            source === destination && there
+              ? {
+                  kind: "item.move",
+                  opId: this.#newId(),
+                  ts: this.#clock.now(),
+                  itemId: blobId,
+                  keyringId,
+                }
+              : this.#copy(held, keyringId),
+        });
       }
     }
-    return this.commitAll(ops);
+
+    return { copies, removals };
+  }
+
+  /**
+   * Saves that name a different keyring from the one the password is on.
+   *
+   * The edit form has a keyring picker, so this is a move somebody made while
+   * changing something else. Written as an ordinary save it lands in the new
+   * document and says nothing to the old one, which goes on holding the
+   * password for whoever could read it there.
+   */
+  #relocateSaves(
+    view: View,
+    ops: readonly VaultOp[],
+  ): { staying: VaultOp[]; copies: Targeted[]; removals: Targeted[] } {
+    const moving = new Map<string, Extract<VaultOp, { kind: "item.put" }>>();
+    for (const op of ops) {
+      if (op.kind !== "item.put") continue;
+      const item = view.composed.items[op.itemId];
+      // A file is stored wherever it is wanted, so saving one is never a move.
+      if (!item || item.deleted.value || isBlobItem(item)) continue;
+      const destination = datasetForItem(view.composed, op.keyringId) ?? VAULT_DOCUMENT;
+      if (destination === this.#homeOf(view, op.itemId)) continue;
+      const known = moving.get(op.itemId);
+      if (!known || op.ts > known.ts) moving.set(op.itemId, op);
+    }
+    if (moving.size === 0) return { staying: [...ops], copies: [], removals: [] };
+    const replaced = new Set([...moving.values()].map((op) => op.opId));
+    const { copies, removals } = this.#relocate(
+      view,
+      [...moving.values()].map((save) => ({
+        itemId: save.itemId,
+        keyringId: save.keyringId,
+        save,
+      })),
+    );
+    return { staying: ops.filter((op) => !replaced.has(op.opId)), copies, removals };
   }
 
   /**
@@ -402,18 +769,17 @@ export class VaultSync {
    * that vanished.
    */
   async deleteKeyringWithItems(keyringId: string): Promise<VaultState> {
-    const current = await this.state();
+    const view = await this.#view();
     // Files too: a keyring's attachments are items on it, and leaving them
     // would keep somebody's scanned passport in the vault after they deleted
     // the folder they put it in.
-    const doomed = liveItems(current).filter((item) => item.keyring.value === keyringId);
-    return this.commitAll([
-      ...this.#deletionOps(current, doomed.map((item) => item.id)),
+    const doomed = liveItems(view.composed).filter((item) => item.keyring.value === keyringId);
+    const { copies, removals } = this.#deletion(view, doomed.map((item) => item.id));
+    return this.#commitView(view, copies, [
+      ...removals,
       {
-        kind: "keyring.delete" as const,
-        opId: this.#newId(),
-        ts: this.#clock.now(),
-        keyringId,
+        documentId: VAULT_DOCUMENT,
+        op: { kind: "keyring.delete", opId: this.#newId(), ts: this.#clock.now(), keyringId },
       },
     ]);
   }
@@ -434,24 +800,50 @@ export class VaultSync {
    * either order on any device: wherever the two meet, the live copy is the
    * later write and wins.
    *
-   * The undo history does not travel. It is a local window onto values this
-   * document once held, and carrying it into a keyring somebody else can read
-   * would hand them superseded passwords they were never shown.
+   * The copy does not include the history, because a keyring somebody else can
+   * read would be handing them superseded passwords they were never shown.
+   * `#earlierValues` carries it separately when that is not so.
    */
-  #relocation(item: ItemRecord, keyringId: string): VaultOp[] {
-    const fields: Record<ItemField, string | undefined> = {};
-    for (const [field, value] of Object.entries(item.fields)) fields[field] = value.value;
-    return [
-      { kind: "item.purge", opId: this.#newId(), ts: this.#clock.now(), itemId: item.id },
-      {
-        kind: "item.put",
+  #relocation(item: ItemRecord, keyringId: string): [VaultOp, VaultOp] {
+    return [this.#purge(item.id), this.#copy(item, keyringId)];
+  }
+
+  #purge(itemId: string): Extract<VaultOp, { kind: "item.purge" }> {
+    return { kind: "item.purge", opId: this.#newId(), ts: this.#clock.now(), itemId };
+  }
+
+  /**
+   * A password's superseded values, as the saves they originally were.
+   *
+   * No operation says "here is some history", and none is needed: replaying an
+   * old save before the current one leaves exactly the record that editing it
+   * here all along would have. The KeePass import does the same.
+   */
+  #earlierValues(item: ItemRecord, keyringId: string): VaultOp[] {
+    return historyOf(item)
+      .filter((entry) => entry.value !== "")
+      .sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0))
+      .map((entry) => ({
+        kind: "item.put" as const,
         opId: this.#newId(),
-        ts: this.#clock.now(),
+        ts: entry.ts,
         itemId: item.id,
         keyringId,
-        fields,
-      },
-    ];
+        fields: { [entry.field]: entry.value },
+      }));
+  }
+
+  #copy(item: ItemRecord, keyringId: string): Extract<VaultOp, { kind: "item.put" }> {
+    const fields: Record<ItemField, string | undefined> = {};
+    for (const [field, value] of Object.entries(fieldsOf(item))) fields[field] = value.value;
+    return {
+      kind: "item.put",
+      opId: this.#newId(),
+      ts: this.#clock.now(),
+      itemId: item.id,
+      keyringId,
+      fields,
+    };
   }
 
   /**
@@ -463,7 +855,17 @@ export class VaultSync {
    * that document.
    */
   #itemsOn(composed: VaultState, keyringId: string): ItemRecord[] {
-    return liveItems(composed).filter((item) => item.keyring.value === keyringId);
+    const there = liveItems(composed).filter((item) => item.keyring.value === keyringId);
+    // A file attached on two keyrings is one record that names only one of
+    // them, so the other has to ask for it.
+    const ids = new Set(there.map((item) => item.id));
+    for (const { blobId } of there.flatMap(attachmentsOf)) {
+      const file = composed.items[blobId];
+      if (ids.has(blobId) || !holdsFile(file)) continue;
+      ids.add(blobId);
+      there.push(file!);
+    }
+    return there;
   }
 
   /**
@@ -483,6 +885,14 @@ export class VaultSync {
     keyringId: string,
     datasetId: string,
     sourceKeyringId?: string,
+    /**
+     * Bring earlier values too, for a document only its owner can read.
+     *
+     * Every keyring is given a document of its own, so without this the first
+     * backup threw away every previous password in the vault, including the
+     * ones an import had just carried over from KeePass.
+     */
+    { keepHistory = false }: { keepHistory?: boolean } = {},
   ): Promise<VaultState> {
     if (!datasetId) throw new Error("A shared keyring needs a document to live in.");
     const vault = await this.#storage.readState();
@@ -501,6 +911,14 @@ export class VaultSync {
     const alias = sourceKeyringId && sourceKeyringId !== keyringId ? sourceKeyringId : null;
     const moving = this.#itemsOn(composed, keyringId);
     const relocations = moving.map((item) => this.#relocation(item, alias ?? keyringId));
+    // A file another keyring in the vault still has attached stays there too.
+    const leaving = new Set(moving.map((item) => item.id));
+    const stillWanted = new Set(
+      liveItems(vault)
+        .filter((item) => !leaving.has(item.id))
+        .flatMap(attachmentsOf)
+        .map(({ blobId }) => blobId),
+    );
 
     // Read rather than taken from the composed map, which only holds documents
     // that are *already* bound. This one is not, and a document that has just
@@ -527,14 +945,21 @@ export class VaultSync {
               name: keyring.name.value,
             },
           ];
-    const datasetOps: VaultOp[] = [...renames, ...relocations.map(([, put]) => put!)];
-    const dataset = applyOps(base, datasetOps);
-    if (datasetOps.length > 0) {
-      await this.#storage.commitAll(datasetOps, dataset, datasetId);
-    }
+    const earlier = keepHistory
+      ? moving
+          .filter((item) => !isBlobItem(item))
+          .flatMap((item) => this.#earlierValues(item, alias ?? keyringId))
+      : [];
+    const datasetOps: VaultOp[] = [...renames, ...earlier, ...relocations.map(([, put]) => put)];
+    const dataset =
+      datasetOps.length > 0
+        ? await this.#storage.commitAll(datasetOps, applyOps(base, datasetOps), datasetId)
+        : base;
 
     const vaultOps: VaultOp[] = [
-      ...relocations.map(([tombstone]) => tombstone!),
+      ...relocations
+        .map(([tombstone]) => tombstone)
+        .filter((op) => op.kind !== "item.purge" || !stillWanted.has(op.itemId)),
       {
         kind: "keyring.bind",
         opId: this.#newId(),
@@ -544,13 +969,60 @@ export class VaultSync {
         ...(alias ? { sourceKeyringId: alias } : {}),
       },
     ];
-    const remaining = applyOps(vault, vaultOps);
-    await this.#storage.commitAll(vaultOps, remaining, VAULT_DOCUMENT);
+    const remaining = await this.#storage.commitAll(
+      vaultOps,
+      applyOps(vault, vaultOps),
+      VAULT_DOCUMENT,
+    );
 
     datasets.set(datasetId, dataset);
     await this.#storage.writeClock(this.#clock.snapshot());
     await this.#refreshPending();
     return composeVault(remaining, datasets);
+  }
+
+  /**
+   * Leave only what is on the list in documents somebody new is about to read.
+   *
+   * Every keyring has a document of its own, and it keeps what each password
+   * used to be and the ones that were deleted, so that a mistake can be undone.
+   * Sharing the keyring handed all of that over as well: a password changed
+   * *because* somebody knew it came with the one it replaced.
+   *
+   * Gone for whoever is on the keyring already too, since it is one document
+   * and there is no keeping something in it from only some of its readers.
+   */
+  async forgetEarlier(datasetIds: readonly string[]): Promise<void> {
+    for (const datasetId of datasetIds) {
+      const document = await this.#storage.readState(datasetId);
+      const ops: VaultOp[] = [];
+      for (const item of Object.values(itemsOf(document))) {
+        if (isEmptied(item)) continue;
+        if (item.deleted.value) {
+          ops.push(this.#purge(item.id));
+          continue;
+        }
+        const fields = fieldsOf(item);
+        const upTo: Record<ItemField, Hlc> = {};
+        for (const { field } of historyOf(item)) {
+          const current = fields[field];
+          if (current) upTo[field] = current.ts;
+        }
+        if (Object.keys(upTo).length === 0) continue;
+        ops.push({
+          kind: "item.forget",
+          opId: this.#newId(),
+          ts: this.#clock.now(),
+          itemId: item.id,
+          upTo,
+        });
+      }
+      if (ops.length > 0) {
+        await this.#storage.commitAll(ops, applyOps(document, ops), datasetId);
+      }
+    }
+    await this.#storage.writeClock(this.#clock.snapshot());
+    await this.#refreshPending();
   }
 
   /**
@@ -588,7 +1060,7 @@ export class VaultSync {
 
     const returning = this.#itemsOn(composed, keyringId);
     const ops: VaultOp[] = [
-      ...returning.map((item) => this.#relocation(item, keyringId)[1]!),
+      ...returning.map((item) => this.#copy(item, keyringId)),
       {
         kind: "keyring.put",
         opId: this.#newId(),
@@ -605,8 +1077,7 @@ export class VaultSync {
       },
     ];
 
-    const returned = applyOps(vault, ops);
-    await this.#storage.commitAll(ops, returned, VAULT_DOCUMENT);
+    const returned = await this.#storage.commitAll(ops, applyOps(vault, ops), VAULT_DOCUMENT);
 
     datasets.delete(datasetId);
     await this.#storage.writeClock(this.#clock.snapshot());
@@ -699,45 +1170,56 @@ export class VaultSync {
    * to two passwords cost one copy, and what makes two devices attaching the
    * same file converge instead of duplicating it.
    */
-  attachFile(input: {
+  attachFile(input: { itemId: string; keyringId: string } & AttachedFile): Promise<VaultState> {
+    return this.saveItem({ ...input, fields: {}, files: [input] });
+  }
+
+  /**
+   * One password and the files being added to it, in one write.
+   *
+   * Together, so a crash cannot leave a password naming a file that was never
+   * stored, or a file nothing names. The pointers go in the password's own
+   * operation rather than a second one, because a save can also move the
+   * password to another keyring and only one operation should decide where.
+   */
+  saveItem(input: {
     itemId: string;
     keyringId: string;
-    blobId: string;
-    name: string;
-    type: string;
-    data: string;
-    /**
-     * The file's real size, not the length of its base64.
-     *
-     * Base64 is a third larger and rounds, so deriving the size from it told
-     * somebody their 395-byte file was 396 bytes. A number on screen that is
-     * almost right is worse than one that is obviously derived.
-     */
-    bytes: number;
+    fields: Record<ItemField, string | undefined>;
+    files?: readonly AttachedFile[];
+    /** Anything that has to be written ahead of it, such as its keyring. */
+    first?: readonly VaultOp[];
   }): Promise<VaultState> {
+    const files = input.files ?? [];
     return this.commitAll([
-      {
-        kind: "item.put",
-        opId: this.#newId(),
-        ts: this.#clock.now(),
-        itemId: input.blobId,
-        keyringId: input.keyringId,
-        fields: {
-          kind: BLOB_KIND,
-          name: input.name,
-          type: input.type,
-          size: String(input.bytes),
-          // Prefixed so it is masked, never rendered, and never logged.
-          "secret:data": input.data,
-        },
-      },
+      ...(input.first ?? []),
+      ...files.map(
+        (file): VaultOp => ({
+          kind: "item.put",
+          opId: this.#newId(),
+          ts: this.#clock.now(),
+          itemId: file.blobId,
+          keyringId: input.keyringId,
+          fields: {
+            kind: BLOB_KIND,
+            name: file.name,
+            type: file.type,
+            size: String(file.bytes),
+            // Prefixed so it is masked, never rendered, and never logged.
+            "secret:data": file.data,
+          },
+        }),
+      ),
       {
         kind: "item.put",
         opId: this.#newId(),
         ts: this.#clock.now(),
         itemId: input.itemId,
         keyringId: input.keyringId,
-        fields: { [attachmentField(input.blobId)]: input.name },
+        fields: {
+          ...input.fields,
+          ...Object.fromEntries(files.map((file) => [attachmentField(file.blobId), file.name])),
+        },
       },
     ]);
   }
@@ -750,34 +1232,29 @@ export class VaultSync {
    * possible to know.
    */
   async removeAttachment(itemId: string, blobId: string): Promise<VaultState> {
-    const composed = await this.state();
-    const referenced = liveItems(composed).some(
-      (item) =>
-        item.id !== itemId && attachmentsOf(item).some((file) => file.blobId === blobId),
+    const view = await this.#view();
+    const home = this.#homeOf(view, itemId);
+    const files = this.#releaseFiles(
+      view,
+      new Map([[home, new Set([blobId])]]),
+      new Set([itemId]),
     );
-
-    return this.commitAll([
+    return this.#commitView(view, files.copies, [
       {
-        kind: "item.put",
-        opId: this.#newId(),
-        ts: this.#clock.now(),
-        itemId,
-        keyringId: composed.items[itemId]?.keyring.value ?? "",
-        // Emptied rather than removed: a CRDT has no way to say "this field is
-        // gone" except by writing a later value, and empty is what the readers
-        // already treat as no attachment.
-        fields: { [attachmentField(blobId)]: "" },
+        documentId: home,
+        op: {
+          kind: "item.put",
+          opId: this.#newId(),
+          ts: this.#clock.now(),
+          itemId,
+          keyringId: view.composed.items[itemId]?.keyring.value ?? "",
+          // Emptied rather than removed: a CRDT has no way to say "this field
+          // is gone" except by writing a later value, and empty is what the
+          // readers already treat as no attachment.
+          fields: { [attachmentField(blobId)]: "" },
+        },
       },
-      ...(referenced
-        ? []
-        : [
-            {
-              kind: "item.purge" as const,
-              opId: this.#newId(),
-              ts: this.#clock.now(),
-              itemId: blobId,
-            },
-          ]),
+      ...files.removals,
     ]);
   }
 
@@ -788,6 +1265,131 @@ export class VaultSync {
       ts: this.#clock.now(),
       itemId,
     });
+  }
+
+  /**
+   * Deleted passwords that can still be brought back, latest first.
+   *
+   * Including those that went with their keyring. Their document is no longer
+   * part of the vault, so they are in nothing `state` returns.
+   */
+  async deleted(): Promise<DeletedItem[]> {
+    return (await this.#deletedView()).found;
+  }
+
+  async #deletedView(): Promise<{ view: View; left: Set<string>; found: DeletedItem[] }> {
+    const view = await this.#view();
+    const left = await this.#heldDeletedDatasets(view.vault);
+    for (const { datasetId } of left) {
+      view.datasets.set(datasetId, await this.#storage.readState(datasetId));
+    }
+    const found = new Map<string, DeletedItem>();
+    for (const item of deletedItems(view.composed)) {
+      const documentId = this.#homeOf(view, item.id);
+      found.set(item.id, {
+        item,
+        keyringId: item.keyring.value,
+        documentId,
+        deletedAt: item.deleted.ts,
+      });
+    }
+    for (const { keyringId, datasetId } of left) {
+      for (const item of Object.values(itemsOf(this.#document(view, datasetId)))) {
+        const shown = view.composed.items[item.id];
+        if (isBlobItem(item) || isEmptied(item) || (shown && !shown.deleted.value)) continue;
+        // On a device that only heard about the keyring, they went when it did.
+        const deletedAt = (item.deleted.value ? item : view.vault.keyrings[keyringId]!).deleted.ts;
+        const known = found.get(item.id);
+        if (known && known.deletedAt >= deletedAt) continue;
+        found.set(item.id, { item, keyringId, documentId: datasetId, deletedAt });
+      }
+    }
+    return {
+      view,
+      left: new Set(left.map(({ datasetId }) => datasetId)),
+      found: [...found.values()].sort((a, b) => (a.deletedAt < b.deletedAt ? 1 : -1)),
+    };
+  }
+
+  /**
+   * Bring a deleted password back, onto this keyring.
+   *
+   * Its files usually don't come with it: deleting takes the bytes. The names
+   * of those are taken off too, or each would sit there for good saying it was
+   * still arriving from another device.
+   */
+  async bringBack(itemId: string, keyringId: string): Promise<VaultState> {
+    const { view, left, found } = await this.#deletedView();
+    const entry = found.find(({ item }) => item.id === itemId);
+    if (!entry) return view.composed;
+    const { item, documentId: source } = entry;
+    const destination = datasetForItem(view.composed, keyringId) ?? VAULT_DOCUMENT;
+    const moving = source !== destination;
+
+    const removals: Targeted[] = moving
+      ? [
+          { documentId: source, op: this.#purge(itemId) },
+          ...(left.has(source) ? this.#purgeFiles(view, source, new Set([itemId])) : []),
+        ]
+      : [];
+    const copies: Targeted[] = [];
+    const missing: Record<ItemField, string> = {};
+    for (const { blobId } of attachmentsOf(item)) {
+      const there = itemsOf(this.#document(view, destination))[blobId];
+      const records = [there, view.composed.items[blobId], itemsOf(this.#document(view, source))[blobId]];
+      const held = records.find(holdsFile);
+      if (!held) {
+        // Never seen here at all is different: it may yet turn up.
+        if (records.some(Boolean)) missing[attachmentField(blobId)] = "";
+      } else if (held !== there) {
+        copies.push({ documentId: destination, op: this.#copy(held, keyringId) });
+      }
+    }
+    if (moving && !this.#isShared(keyringId)) {
+      for (const op of this.#earlierValues(item, keyringId)) {
+        copies.push({ documentId: destination, op });
+      }
+    }
+    const copy = this.#copy(item, keyringId);
+    copies.push({
+      documentId: destination,
+      op: { ...copy, fields: moving ? { ...copy.fields, ...missing } : missing },
+    });
+    return this.#commitView(view, copies, removals);
+  }
+
+  /** Empty deleted passwords for good, here and in the backup. */
+  async forgetItems(itemIds: readonly string[]): Promise<VaultState> {
+    const { view, left, found } = await this.#deletedView();
+    const going = new Set(itemIds);
+    const removals: Targeted[] = [];
+    for (const { item, documentId } of found) {
+      if (!going.has(item.id)) continue;
+      const holding = [...left].filter((id) => {
+        const record = itemsOf(this.#document(view, id))[item.id];
+        return record !== undefined && !isEmptied(record);
+      });
+      for (const id of new Set([documentId, ...holding])) {
+        removals.push({ documentId: id, op: this.#purge(item.id) });
+      }
+    }
+    for (const documentId of left) removals.push(...this.#purgeFiles(view, documentId, going));
+    return this.#commitView(view, [], removals);
+  }
+
+  /** The files in a deleted keyring's document that only these were holding. */
+  #purgeFiles(view: View, documentId: string, leaving: ReadonlySet<string>): Targeted[] {
+    const items = itemsOf(this.#document(view, documentId));
+    const wanted = new Set<string>();
+    const going = new Set<string>();
+    for (const item of Object.values(items)) {
+      for (const { blobId } of attachmentsOf(item)) {
+        (leaving.has(item.id) ? going : wanted).add(blobId);
+      }
+    }
+    return [...going]
+      .filter((blobId) => !wanted.has(blobId) && holdsFile(items[blobId]))
+      .map((blobId) => ({ documentId, op: this.#purge(blobId) }));
   }
 
   /** One password to another keyring, crossing documents if it has to. */
@@ -803,6 +1405,49 @@ export class VaultSync {
       keyringId: input.keyringId ?? this.#newId(),
       name: input.name,
     });
+  }
+
+  /**
+   * Somewhere to put things, for a vault that has no keyring.
+   *
+   * Dated before everything, because on a new device it is made before the
+   * device has seen the account's backup. Dated now, it was the latest word on
+   * a keyring every vault has, and joining the backup put its name back to
+   * "Just mine" on every device.
+   *
+   * A new id when that one was deleted, because deleting is for good: putting
+   * the same keyring again left a vault with nowhere to save anything.
+   */
+  async ensureSomewhere(): Promise<VaultState> {
+    const current = await this.state();
+    if (liveKeyrings(current).length > 0) return current;
+    if (current.keyrings[FIRST_KEYRING]) return this.putKeyring({ name: "Just mine" });
+    return this.commit({
+      kind: "keyring.put",
+      opId: this.#newId(),
+      ts: FIRST_KEYRING_TS,
+      keyringId: FIRST_KEYRING,
+      name: "Just mine",
+    });
+  }
+
+  /**
+   * Keyrings on the list whose passwords have never reached this device.
+   *
+   * The list says a keyring exists and its own file says what is in it, so one
+   * can arrive without the other. It then looks like an empty keyring, which is
+   * the one thing it must not be mistaken for.
+   */
+  async notArrived(): Promise<string[]> {
+    const vault = await this.#storage.readState();
+    const waiting: string[] = [];
+    for (const { keyringId, datasetId } of boundDatasets(vault)) {
+      const held = await this.#storage.readState(datasetId);
+      if (Object.keys(held.keyrings).length === 0 && Object.keys(held.items).length === 0) {
+        waiting.push(keyringId);
+      }
+    }
+    return waiting;
   }
 
   deleteKeyring(keyringId: string): Promise<VaultState> {
@@ -852,7 +1497,41 @@ export class VaultSync {
         // Already recorded in #lastError by the document's own run.
       }
     }
+    await this.#syncDeletedKeyrings(vault);
     return { ...outcome, pending: await this.#refreshPending() };
+  }
+
+  /**
+   * Send a deleted keyring's deletions to the file it had.
+   *
+   * Only until there is nothing left in it, and only when nobody else can open
+   * it. Failing is quiet: the work stays queued, and the count says so.
+   */
+  async #syncDeletedKeyrings(vault: VaultState): Promise<void> {
+    for (const { datasetId } of await this.#heldDeletedDatasets(vault)) {
+      const remote = this.#remoteFor(datasetId);
+      if (!remote || this.#alone.get(datasetId) === false) continue;
+      const waiting = (await this.#storage.pending(datasetId)).length > 0;
+      const items = Object.values(itemsOf(await this.#storage.readState(datasetId)));
+      if (!waiting && items.every(isEmptied)) continue;
+      try {
+        if (!this.#alone.has(datasetId)) {
+          this.#alone.set(datasetId, await this.#aloneOn(datasetId));
+        }
+        if (this.#alone.get(datasetId)) await this.#syncDocument(datasetId, remote);
+      } catch {
+        // Not known, so nothing is sent. Asked again next time.
+      }
+    }
+  }
+
+  async #heldDeletedDatasets(
+    vault: VaultState,
+  ): Promise<{ keyringId: string; datasetId: string }[]> {
+    const deleted = deletedDatasets(vault);
+    if (deleted.length === 0) return [];
+    const held = new Set(await this.#storage.knownDocuments());
+    return deleted.filter(({ datasetId }) => held.has(datasetId));
   }
 
   async #syncDocument(
@@ -894,6 +1573,12 @@ export class VaultSync {
         const merged = applyOps(mergeVaults(base, local), pending);
 
         if (remote && fingerprint(merged) === fingerprint(remote.state)) {
+          if (remembersPurged(remote.state) || remembersForgotten(remote.state, merged)) {
+            // Same content, except for something it was told to forget. Worth
+            // a write, and worth nothing more: somebody who can only read this
+            // file cannot fix it, and their sync has not failed because of it.
+            await store.write(merged, remote.version, false).catch(() => undefined);
+          }
           await this.#storage.applyRemote(merged, documentId);
           await this.#storage.ack(pendingIds, documentId);
           this.#lastError = null;
@@ -997,6 +1682,9 @@ export class VaultSync {
   async #refreshPending(): Promise<number> {
     let total = (await this.#storage.pending()).length;
     for (const documentId of await this.#storage.knownDocuments()) {
+      // Deletions that will never be sent, because the file is also somebody
+      // else's. Counting them would say "not backed up" for good.
+      if (this.#alone.get(documentId) === false) continue;
       total += (await this.#storage.pending(documentId)).length;
     }
     this.#pendingCount = total;
@@ -1041,7 +1729,8 @@ export class VaultSync {
     return op;
   }
 
-  #documentFor(op: VaultOp, composed: VaultState): string {
+  #documentFor(op: VaultOp, view: View): string {
+    const { composed } = view;
     switch (op.kind) {
       case "keyring.delete":
       case "keyring.bind":
@@ -1053,9 +1742,7 @@ export class VaultSync {
       case "item.move":
         return datasetForItem(composed, op.keyringId) ?? VAULT_DOCUMENT;
       default:
-        return (
-          datasetForItem(composed, composed.items[op.itemId]?.keyring.value) ?? VAULT_DOCUMENT
-        );
+        return this.#homeOf(view, op.itemId);
     }
   }
 }

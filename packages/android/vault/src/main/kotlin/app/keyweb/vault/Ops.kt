@@ -61,6 +61,22 @@ sealed interface VaultOp {
         val itemId: String,
     ) : VaultOp
 
+    /**
+     * Drop what an item's fields held before the writes named in [upTo].
+     *
+     * The values themselves are named rather than "everything so far", so that
+     * replaying this on a device that has moved on forgets the same things and
+     * nothing since.
+     */
+    @Serializable
+    @SerialName("item.forget")
+    data class ItemForget(
+        override val opId: String,
+        override val ts: Hlc,
+        val itemId: String,
+        val upTo: Map<ItemField, Hlc>,
+    ) : VaultOp
+
     @Serializable
     @SerialName("item.move")
     data class ItemMove(
@@ -172,7 +188,7 @@ fun applyOp(state: VaultState, op: VaultOp): VaultState = when (op) {
             deleted = pickReg(existing.deleted, Reg(false, op.ts)) ?: Reg(false, op.ts),
             fields = fields,
             history = history,
-        )
+        ).withoutForgotten()
         state.copy(items = state.items + (op.itemId to next))
     }
 
@@ -205,6 +221,19 @@ fun applyOp(state: VaultState, op: VaultOp): VaultState = when (op) {
             history = emptyList(),
         )
         state.copy(items = state.items + (op.itemId to next))
+    }
+
+    is VaultOp.ItemForget -> {
+        val existing = state.items[op.itemId]
+        if (existing == null) {
+            state
+        } else {
+            val forgotten = (existing.forgotten.keys + op.upTo.keys).associateWith { field ->
+                maxOf(existing.forgotten[field] ?: "", op.upTo[field] ?: "")
+            }
+            val next = existing.copy(forgotten = forgotten).withoutForgotten()
+            state.copy(items = state.items + (op.itemId to next))
+        }
     }
 
     is VaultOp.ItemMove -> {

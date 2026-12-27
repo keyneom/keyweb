@@ -152,8 +152,10 @@ fun ImportScreen(
                     // Nothing has been copied yet. A bulk change nobody has seen
                     // the shape of is not something to ask anyone to trust.
                     Text(
-                        "Found ${state.entryCount} passwords in ${state.keyringNames.size} " +
-                            "folders. Nothing has been copied yet.",
+                        "Found ${state.entryCount} password${if (state.entryCount == 1) "" else "s"} " +
+                            "in ${state.keyringNames.size} " +
+                            "folder${if (state.keyringNames.size == 1) "" else "s"}. " +
+                            "Nothing has been copied yet.",
                         color = status.muted,
                         modifier = Modifier.padding(vertical = 10.dp),
                     )
@@ -182,6 +184,43 @@ fun ImportScreen(
                         Text(
                             "Earlier versions are coming too, so you can still see what a " +
                                 "password used to be.",
+                            color = status.muted,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        )
+                    }
+
+                    if (state.attached > 0) {
+                        Text(
+                            (if (state.attached == 1) "One attached file" else "${state.attached} attached files") +
+                                " (${humanSize(state.attachedBytes)}) " +
+                                (if (state.attached == 1) "is" else "are") + " coming too.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        )
+                    }
+
+                    // Said, because a file that quietly isn't there looks like
+                    // one this import lost.
+                    if (state.unreadable.isNotEmpty()) {
+                        Text(
+                            "Your KeePass file lists " +
+                                state.unreadable.joinToString(", ") { "${it.name} (on ${it.title})" } +
+                                ", but there is nothing in " +
+                                (if (state.unreadable.size == 1) "it" else "them") + " to bring across.",
+                            color = status.muted,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        )
+                    }
+                    if (state.pastFiles > 0) {
+                        val one = state.pastFiles == 1
+                        Text(
+                            (if (one) "One file you" else "${state.pastFiles} files you") +
+                                " took off a password in KeePass " + (if (one) "is" else "are") +
+                                " still in its history there. " + (if (one) "It stays" else "They stay") +
+                                " behind, so keep your original if you might want " +
+                                (if (one) "it." else "them."),
                             color = status.muted,
                             style = MaterialTheme.typography.bodyMedium,
                             modifier = Modifier.padding(bottom = 8.dp),
@@ -234,7 +273,12 @@ fun ImportScreen(
                 ImportStage.DONE -> {
                     StatusLine(
                         Tone.SAFE,
-                        "${state.importedCount} passwords are now in Keyweb.",
+                        "${state.importedCount} passwords" +
+                            when (state.attached) {
+                                0 -> ""
+                                1 -> " and 1 file"
+                                else -> " and ${state.attached} files"
+                            } + " are now in Keyweb.",
                         "Your folders came across as keyrings. Your KeePass file is " +
                             "untouched — Keyweb only ever read it.",
                         Modifier.padding(vertical = 12.dp),
@@ -270,7 +314,7 @@ private fun Choosing(
 
     Text(
         "Keyweb can read a KeePass or KeeWeb file — the kind ending in .kdbx. " +
-            "Your folders and tags come across with it.",
+            "Your folders, tags and attached files come across with it.",
         color = status.muted,
         modifier = Modifier.padding(vertical = 10.dp),
     )

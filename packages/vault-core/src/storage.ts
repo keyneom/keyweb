@@ -21,6 +21,11 @@ import { applyOp } from "./ops.js";
  *    assignment: an edit committed while a sync was in flight lives only in
  *    local state, and overwriting instead of joining is exactly how a saved
  *    password silently disappears.
+ *
+ *  - `commit` joins too, and for the same reason. The state it is given was
+ *    worked out from a read made a moment earlier, and a sync, another tab or
+ *    another tap may have written since. Storing it as it stands took their
+ *    work off this device, and with no backup set up nothing ever put it back.
  */
 /**
  * Which document an operation concerns.
@@ -34,11 +39,11 @@ export const VAULT_DOCUMENT = "";
 
 export interface VaultStorage {
   readState(documentId?: string): Promise<VaultState>;
-  /** Atomic: persist `nextState` and append `op` to the outbox together. */
-  commit(op: VaultOp, nextState: VaultState): Promise<void>;
-  /** Atomic: join `incoming` into the current state and return the result. */
+  /** Atomic: join `nextState` in and append `op` to the outbox together. Returns what is stored. */
+  commit(op: VaultOp, nextState: VaultState): Promise<VaultState>;
   /**
-   * Atomic: persist [nextState] and append every op in [ops] together.
+   * Atomic: join [nextState] in and append every op in [ops] together.
+   * Returns what is stored, which may hold more than [nextState] did.
    *
    * The whole point is that it is one write. Committing a bulk change one op
    * at a time re-encrypts the entire vault per op, which is what made deleting
@@ -48,7 +53,8 @@ export interface VaultStorage {
     ops: readonly VaultOp[],
     nextState: VaultState,
     documentId?: string,
-  ): Promise<void>;
+  ): Promise<VaultState>;
+  /** Atomic: join `incoming` into the current state and return the result. */
   applyRemote(incoming: VaultState, documentId?: string): Promise<VaultState>;
   /** Operations not yet proven present in a published revision, oldest first. */
   pending(documentId?: string): Promise<VaultOp[]>;
@@ -129,28 +135,31 @@ export class MemoryVaultStorage implements VaultStorage {
     return this.#states.get(documentId) ?? emptyVault();
   }
 
-  async commit(op: VaultOp, nextState: VaultState): Promise<void> {
-    this.#states.set(VAULT_DOCUMENT, nextState);
-    this.#outbox(VAULT_DOCUMENT).push({ op, seq: this.#seq++ });
+  async commit(op: VaultOp, nextState: VaultState): Promise<VaultState> {
+    return this.#join(nextState, [op], VAULT_DOCUMENT);
+  }
+
+  #join(incoming: VaultState, ops: readonly VaultOp[], documentId: string): VaultState {
+    const outbox = this.#outbox(documentId);
+    for (const op of ops) outbox.push({ op, seq: this.#seq++ });
+    const joined = mergeVaults(this.#states.get(documentId) ?? emptyVault(), incoming);
+    this.#states.set(documentId, joined);
+    return joined;
   }
 
   async commitAll(
     ops: readonly VaultOp[],
     nextState: VaultState,
     documentId: string = VAULT_DOCUMENT,
-  ): Promise<void> {
-    this.#states.set(documentId, nextState);
-    const outbox = this.#outbox(documentId);
-    for (const op of ops) outbox.push({ op, seq: this.#seq++ });
+  ): Promise<VaultState> {
+    return this.#join(nextState, ops, documentId);
   }
 
   async applyRemote(
     incoming: VaultState,
     documentId: string = VAULT_DOCUMENT,
   ): Promise<VaultState> {
-    const joined = mergeVaults(await this.readState(documentId), incoming);
-    this.#states.set(documentId, joined);
-    return joined;
+    return this.#join(incoming, [], documentId);
   }
 
   async pending(documentId: string = VAULT_DOCUMENT): Promise<VaultOp[]> {

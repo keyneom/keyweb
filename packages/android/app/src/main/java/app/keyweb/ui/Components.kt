@@ -201,6 +201,8 @@ fun BackupStatusLine(
     onChooseBackupFile: ((String) -> Unit)? = null,
     /** Opens the screen that takes the code protecting the backup on file. */
     onEnterBackupCode: (() -> Unit)? = null,
+    /** Nothing is saved on this phone. */
+    empty: Boolean = false,
 ) {
     val error = status.lastError
     val published = status.lastPublishedAtMs
@@ -209,6 +211,23 @@ fun BackupStatusLine(
     val label = { text: String -> if (status.syncing) "Checking…" else text }
     val sync = onSync
     when {
+        /*
+         * A phone with nothing in it isn't warned about losing it.
+         *
+         * It is most likely a new phone, and the person on it is wondering
+         * where their passwords are. "Set up backup" is the way to them, and
+         * nothing here used to say so.
+         */
+        !backupConfigured && empty -> StatusLine(
+            Tone.CALM,
+            "Used Keyweb before?",
+            "Connect the same Google account and your passwords come back, along with any " +
+                "keyrings shared with you.",
+            modifier,
+            actionLabel = "Bring them back",
+            onAction = onSetUpBackup,
+        )
+
         !backupConfigured -> StatusLine(
             Tone.ATTENTION,
             "Saved on this phone only.",

@@ -16,9 +16,11 @@ import {
   type KeywebJoinLink,
 } from "./vault/sharing/links";
 import { decodeSharingDatasetFilesV1 } from "@keyneom/sync-kit/sharing";
-import { datasetOf, itemField, liveKeyrings } from "@keyweb/vault-core";
+import { datasetOf, itemField, keyringLabel, liveKeyrings } from "@keyweb/vault-core";
 import type { SharingPublicKeyResponseV1 } from "@keyneom/sync-kit/sharing";
+import { Deleted } from "./screens/Deleted";
 import { Import } from "./screens/Import";
+import { PasswordCheck } from "./screens/PasswordCheck";
 import { Keyrings } from "./screens/Keyrings";
 import { Settings } from "./screens/Settings";
 import { ScanCodes } from "./screens/ScanCodes";
@@ -44,6 +46,8 @@ type Route =
   | { name: "settings" }
   | { name: "import" }
   | { name: "scan" }
+  | { name: "check" }
+  | { name: "deleted" }
   | { name: "share"; keyringId: string };
 
 export function App() {
@@ -51,6 +55,10 @@ export function App() {
   const display = useDisplaySettings();
   const generator = useGeneratorRules();
   const [route, setRoute] = useState<Route>({ name: "list" });
+  /** Where a password was opened from, so closing it goes back there. */
+  const [openedFrom, setOpenedFrom] = useState<{ name: "list" } | { name: "check" }>({
+    name: "list",
+  });
   /** Keyrings picked to share together, while that is being arranged. */
   const [sharingMany, setSharingMany] = useState<string[] | null>(null);
   const [toast, setToast] = useState<{ text: string; tone: "safe" | "risk" } | null>(null);
@@ -339,7 +347,10 @@ export function App() {
           backupConfigured={vault.backupConfigured}
           recoveryNeedsCode={vault.recoveryNeedsCode}
           onAdoptCode={vault.adoptRecoveryCode}
-          onOpen={(itemId) => setRoute({ name: "detail", itemId })}
+          onOpen={(itemId) => {
+            setOpenedFrom({ name: "list" });
+            setRoute({ name: "detail", itemId });
+          }}
           onAdd={() => setRoute({ name: "edit", itemId: null })}
           onManageKeyrings={() => setRoute({ name: "keyrings" })}
           onSettings={() => setRoute({ name: "settings" })}
@@ -358,6 +369,7 @@ export function App() {
             );
           }}
           blockedJoins={vault.blockedJoins}
+          notArrived={vault.notArrived}
           onAdoptBlocked={async (datasetId) => {
             try {
               await vault.adoptBlockedJoin(datasetId);
@@ -387,7 +399,7 @@ export function App() {
           item={current}
           state={vault.state}
           onOpenFile={setViewing}
-          onAttach={(file) => vault.attachFile(current.id, file)}
+          onAttach={(files) => vault.attachFiles(current.id, files)}
           onRemoveFile={async (blobId) => {
             await vault.removeAttachment(current.id, blobId);
             notify("That file was removed from your vault.");
@@ -401,12 +413,12 @@ export function App() {
               })
               .then(() => notify("Put back. The value it replaced is in the list too."));
           }}
-          onBack={() => setRoute({ name: "list" })}
+          onBack={() => setRoute(openedFrom)}
           onEdit={() => setRoute({ name: "edit", itemId: current.id })}
           onDelete={() => {
             void vault.deleteItem(current.id).then(() => {
               notify(`${current.fields.title?.value ?? "That password"} was deleted.`);
-              setRoute({ name: "list" });
+              setRoute(openedFrom);
             });
           }}
           onCopied={notify}
@@ -423,6 +435,7 @@ export function App() {
           onSaveRules={generator.saveRules}
           onRulesUsed={generator.rememberLastRules}
           readOnlyKeyrings={vault.readOnlyKeyrings}
+          onError={(message) => notify(message, "risk")}
           onBack={() => setRoute({ name: "list" })}
           onSave={async (input) => {
             /*
@@ -532,6 +545,8 @@ export function App() {
           onBack={() => setRoute({ name: "list" })}
           onImport={() => setRoute({ name: "import" })}
           onScanCodes={() => setRoute({ name: "scan" })}
+          onCheck={() => setRoute({ name: "check" })}
+          onDeleted={() => setRoute({ name: "deleted" })}
           onLock={() => {
             vault.lock();
             setRoute({ name: "list" });
@@ -548,6 +563,34 @@ export function App() {
           onTurnOnRecoveryKeys={vault.turnOnRecoveryKeys}
           onMakeRecoveryCode={vault.makeRecoveryCode}
           onAdoptRecoveryCode={vault.adoptRecoveryCode}
+        />
+      )}
+
+      {route.name === "check" && (
+        <PasswordCheck
+          state={vault.state}
+          onOpen={(itemId) => {
+            setOpenedFrom({ name: "check" });
+            setRoute({ name: "detail", itemId });
+          }}
+          onBack={() => setRoute({ name: "settings" })}
+        />
+      )}
+
+      {route.name === "deleted" && (
+        <Deleted
+          state={vault.state}
+          readOnlyKeyrings={vault.readOnlyKeyrings}
+          onLoad={vault.deletedPasswords}
+          onBringBack={async (entry, keyringId) => {
+            const next = await vault.bringBack(entry.item.id, keyringId);
+            notify(`${itemField(entry.item, "title") || "It"} is back, in ${keyringLabel(next, keyringId)}.`);
+          }}
+          onForget={async (itemIds) => {
+            await vault.forgetDeleted(itemIds);
+            notify(itemIds.length === 1 ? "Deleted for good." : `${itemIds.length} deleted for good.`);
+          }}
+          onBack={() => setRoute({ name: "settings" })}
         />
       )}
 

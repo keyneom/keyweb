@@ -247,7 +247,24 @@ data class ItemRecord(
     val deleted: Reg<Boolean>,
     /** Superseded field values, newest first, capped at [HISTORY_LIMIT]. */
     val history: List<HistoryEntry> = emptyList(),
-)
+    /**
+     * How far back each field's earlier values have been forgotten.
+     *
+     * Set when a keyring is about to be readable by somebody new: anything a
+     * field held before the write named here is dropped, by every device that
+     * merges this record. Leaving the entries out would not be enough,
+     * because a merge never removes anything and the next device to sync
+     * would hand them straight back.
+     */
+    val forgotten: Map<ItemField, Hlc> = emptyMap(),
+) {
+    /** Without anything in its history that it has been told to forget. */
+    fun withoutForgotten(): ItemRecord {
+        if (forgotten.isEmpty()) return this
+        val kept = history.filterNot { entry -> forgotten[entry.field]?.let { entry.ts < it } == true }
+        return if (kept.size == history.size) this else copy(history = kept)
+    }
+}
 
 @Serializable
 data class KeyringRecord(
@@ -415,6 +432,51 @@ fun keyringLabel(state: VaultState, keyringId: String): String {
 }
 
 fun ItemRecord.field(field: ItemField): String? = fields[field]?.value
+
+/** What a purge leaves: deleted, with nothing left in any field to read. */
+fun ItemRecord.isEmptied(): Boolean =
+    deleted.value && fields.values.all { it.value.isEmpty() }
+
+/**
+ * Deleted passwords that can still be brought back, latest first.
+ *
+ * Deleting one keeps what it held, so that a mistake can be undone. Until
+ * there was somewhere to see them, that meant they could neither be recovered
+ * nor got rid of. One that was purged has nothing left and isn't here.
+ */
+fun deletedItems(state: VaultState): List<ItemRecord> =
+    state.items.values
+        .filter { it.deleted.value && !it.isBlob() && !it.isEmptied() }
+        .sortedByDescending { it.deleted.ts }
+
+/**
+ * Something this state was told to forget and still has.
+ *
+ * Earlier versions could publish a purged password back into the history of
+ * the record it was purged from. History is not part of the fingerprint, so a
+ * state like that looks identical to a clean one and would never be replaced.
+ */
+fun remembersPurged(state: VaultState): Boolean =
+    state.items.values.any { item ->
+        item.isEmptied() && item.history.any { it.value.isNotEmpty() }
+    }
+
+/** Does a file hold a password that is not on its list as it is now? */
+fun holdsEarlier(state: VaultState): Boolean =
+    state.items.values.any { item ->
+        !item.isEmptied() && (item.deleted.value || item.history.any { it.value.isNotEmpty() })
+    }
+
+/**
+ * Has a file still to hear what a device knows was forgotten?
+ *
+ * Not in the fingerprint either, for the same reason, so it has to be asked
+ * separately or the file would keep the old passwords for good.
+ */
+fun remembersForgotten(file: VaultState, known: VaultState): Boolean =
+    known.items.values.any { item ->
+        item.forgotten.any { (field, ts) -> (file.items[item.id]?.forgotten?.get(field) ?: "") < ts }
+    }
 
 /**
  * A stable content fingerprint. Two states that would present identically

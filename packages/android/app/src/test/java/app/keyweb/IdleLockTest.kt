@@ -42,6 +42,14 @@ class IdleLockTest {
     }
 
     @Test
+    fun saysHowLongIsLeftForTheAlarmThatLocksItInTheBackground() {
+        clock += 4 * 60_000L
+        assertEquals(60_000L, idle.left(LockAfter.FIVE))
+        clock += 10 * 60_000L
+        assertEquals(0L, idle.left(LockAfter.FIVE))
+    }
+
+    @Test
     fun theSettingFallsBackToFifteenMinutes() {
         assertEquals(LockAfter.FIFTEEN, LockAfter.fromMinutes(null))
         assertEquals(LockAfter.FIFTEEN, LockAfter.fromMinutes(-1))

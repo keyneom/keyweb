@@ -116,6 +116,9 @@ Each stage is shippable and leaves the app working. All four are done.
 
 Four places where building it changed the design.
 
+*(No longer so: a passkey wraps it, and the code has a lock of its own. See
+[unlocking](unlocking.md).)*
+
 **The sharing identity is wrapped by the recovery code, not the passkey.** The
 plan assumed sync-kit's passkey-wrapped identity carried over. It does not:
 Keyweb on Android is locked by the Android Keystore and a fingerprint, and
@@ -317,3 +320,50 @@ simply not having a passkey.
 The keyrings screen still takes a pasted link, and always will. That is not a
 fallback for an error — it is the path that works on a phone where the person
 has turned link handling off, and on every other platform.
+
+## Deleting a keyring, and what happens to its file
+
+For as long as keyrings have had files of their own, deleting one left its file
+in Drive with every password still in it. The deletions were written on the
+device and queued, and only files of keyrings that still existed were ever
+synced, so they were never sent.
+
+Now they are, with one condition. The file is asked who can open it, and nothing
+is sent unless the answer is "only you". Sending deletions to a file somebody
+else uses would delete the passwords for them as well. What this device
+remembers about sharing isn't good enough for that, because it can be out of
+date. If the file can't be asked, the deletions wait.
+
+A keyring this device knows is shared is left instead of deleted: it goes from
+your vault, and the others keep it.
+
+Deleted passwords stay in the file until somebody empties them from Recently
+deleted, which is what makes bringing one back possible. Attached files go
+straight away.
+
+## A new device
+
+Getting a shared keyring back on a new phone or browser takes three things, and
+each one used to fail without a word.
+
+- **Connecting at all.** The list of keyrings comes from the person's own
+  backup. The passkey that opens it is tried before the printed code is asked
+  for, on Android as on the web.
+- **Finding the file.** A shared keyring is in its owner's Drive folder. The
+  search covers every file the account has been given, not only its own folder.
+  Your own files always win, the index is only ever read from your own folder,
+  and two files claiming one keyring are both ignored.
+- **Saying so when it can't.** A keyring on the list whose file has never been
+  read is named as missing rather than shown as empty.
+
+A keyring shared with you that your backup never recorded is looked for once
+per device. One you removed is not brought back.
+
+## What a new person never sees
+
+A keyring's file keeps deleted passwords and what the others used to be. Just
+before somebody is let in, both are taken out, the file is read back to check,
+and only then is the key given. Each record remembers how far back it was
+forgotten (`forgotten`), so a device that still has the old values can't return
+them. A device still on an older version can, until it updates or a newer one
+next syncs. Older copies of the file have their own keys and stay shut.

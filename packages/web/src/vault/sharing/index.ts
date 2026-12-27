@@ -2,7 +2,6 @@ import { DriveAppDataProtectedSharingIdentityStore } from "@keyneom/sync-kit/sha
 import {
   createProtectedSharingIdentityV1,
   IndexedDbProtectedSharingIdentityStore,
-  PasskeyProtectedSharingIdentityProvider,
 } from "@keyneom/sync-kit/sharing/web-passkey";
 import { boundDatasets } from "@keyweb/vault-core";
 import { createWebPasskeyProvider } from "@keyneom/sync-kit/keys/web-passkey";
@@ -10,6 +9,12 @@ import { authorizeGoogle } from "../googleAuth";
 import { keywebRpId } from "../profile";
 import type { WebCryptoSharingIdentity } from "@keyneom/sync-kit/sharing/web-crypto";
 import {
+  createQuietSharingIdentity,
+  type RememberedSharingKey,
+  type SharingWrappingKey,
+} from "./passkey";
+import {
+  identityFromKeptCode,
   KEYWEB_SHARING_APP_ID,
   KeywebSharingIdentityStore,
   keywebSharingProfile,
@@ -45,32 +50,36 @@ export function sharingIdentityStore(): KeywebSharingIdentityStore {
 /**
  * The identity for this session.
  *
- * Handed one already unlocked by the printed code when the passkey is what was
- * lost; otherwise the passkey unlocks it as on every other device.
+ * Handed one already open when the printed code or a new browser's first touch
+ * opened it; otherwise from the key kept in this browser's copy, and failing
+ * that the passkey. See `passkey.ts`.
  */
-export function createSharingIdentity(recovered?: WebCryptoSharingIdentity | null): SharingIdentityLike {
-  const provider = createPasskeyIdentity();
+export function createSharingIdentity(
+  options: {
+    recovered?: WebCryptoSharingIdentity | null;
+    remembered?: RememberedSharingKey | null;
+    spare?: SharingWrappingKey | null;
+    /** The printed code, when this browser has been given it. */
+    code?: Uint8Array | null;
+  } = {},
+): SharingIdentityLike {
+  const store = sharingIdentityStore();
+  const { code, recovered } = options;
+  const provider = createQuietSharingIdentity({
+    // The same relying party that opens the vault, through the sharing profile
+    // whose HKDF label both platforms share — so the phone and this browser
+    // derive one identity rather than one each.
+    rpId: keywebRpId(),
+    store,
+    remembered: options.remembered ?? null,
+    spare: options.spare ?? null,
+    ...(code ? { withoutAsking: () => identityFromKeptCode(store, code) } : {}),
+  });
   if (!recovered) return provider;
   return {
     getOrCreate: async () => recovered,
     clear: () => provider.clear(),
   };
-}
-
-function createPasskeyIdentity(): PasskeyProtectedSharingIdentityProvider {
-  return new PasskeyProtectedSharingIdentityProvider({
-    appId: KEYWEB_SHARING_APP_ID,
-    // The same passkey that opens the vault, through the sharing profile whose
-    // HKDF label both platforms share — so the phone and this browser derive
-    // one identity rather than one each.
-    passkeyProvider: createWebPasskeyProvider(keywebSharingProfile, { rpId: keywebRpId() }),
-    store: new KeywebSharingIdentityStore({
-      remote: new DriveAppDataProtectedSharingIdentityStore({
-        authorization: () => authorizeGoogle(),
-      }),
-      local: new IndexedDbProtectedSharingIdentityStore({ databaseName: "keyweb-sharing" }),
-    }),
-  });
 }
 
 /**
@@ -128,5 +137,6 @@ export async function recoverSharingIdentityWithCode(
 export * from "./controller";
 export * from "./links";
 export * from "./operations";
+export * from "./passkey";
 export * from "./picker";
 export * from "./recoveryKeys";

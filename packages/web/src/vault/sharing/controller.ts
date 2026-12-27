@@ -4,7 +4,10 @@ import {
   IndexedDbSharedBackupRegistry,
   type SharedBackupController,
 } from "@keyneom/sync-kit/sharing/controller";
-import { GoogleDriveSharedBackupTransport } from "@keyneom/sync-kit/stores/google-drive/sharing";
+import {
+  GoogleDriveSharedBackupTransport,
+  listAccessibleSyncKitDatasets,
+} from "@keyneom/sync-kit/stores/google-drive/sharing";
 import {
   fingerprint,
   mergeVaults,
@@ -54,6 +57,54 @@ const codec = {
 
 export type SharingController = SharedBackupController<VaultState>;
 
+type SharedFile = Awaited<ReturnType<GoogleDriveSharedBackupTransport["listDatasets"]>>[number];
+
+/**
+ * Every keyring file this account can open, whoever's folder it is in.
+ *
+ * sync-kit looks for a file it has no record of in one folder, your own. A
+ * keyring somebody shared with you is in theirs. The device that joined wrote
+ * down which file it was, so it never had to look; a new device has only the
+ * keyring's id, looked in the wrong folder, and was told there was no such
+ * file. The keyring came back with its name and nothing in it.
+ *
+ * Google already knows the answer. Picking the file once, on any device, lets
+ * Keyweb open it for that account from then on, so all it takes is asking.
+ */
+class ReachableFiles extends GoogleDriveSharedBackupTransport {
+  override async listDatasets(): Promise<SharedFile[]> {
+    const own = await super.listDatasets();
+    const authorization = await authorizeGoogle();
+    return withFilesOfOthers(
+      own,
+      await listAccessibleSyncKitDatasets({ appId: KEYWEB_APP_ID, authorization }),
+    );
+  }
+}
+
+/**
+ * Your own files, then the ones only somebody else's folder has.
+ *
+ * Yours win, and the index is only ever yours: a file from somebody else must
+ * not be able to stand in for something of your own by using its name. Two
+ * files from elsewhere claiming to be the same keyring are both left out,
+ * because there is no telling which is real, and the keyring is reported as not
+ * here instead of being filled from the wrong one.
+ */
+export function withFilesOfOthers(own: SharedFile[], everything: SharedFile[]): SharedFile[] {
+  const mine = new Set([INDEX_DATASET_ID, ...own.map((file) => file.datasetId)]);
+  const others = new Map<string, Map<string, SharedFile>>();
+  for (const file of everything) {
+    if (mine.has(file.datasetId)) continue;
+    const claims = others.get(file.datasetId) ?? new Map<string, SharedFile>();
+    others.set(file.datasetId, claims.set(file.fileId, file));
+  }
+  return [
+    ...own,
+    ...[...others.values()].filter((claims) => claims.size === 1).flatMap((claims) => [...claims.values()]),
+  ];
+}
+
 export function createKeywebSharingController(identity: SharingIdentityLike): SharingController {
   const authorizationProvider = {
     authorize: (): Promise<Authorization> => authorizeGoogle(),
@@ -65,14 +116,14 @@ export function createKeywebSharingController(identity: SharingIdentityLike): Sh
     appId: KEYWEB_APP_ID,
     codec,
     identity: () => identity.getOrCreate(),
-    transport: new GoogleDriveSharedBackupTransport({
+    transport: new ReachableFiles({
       appId: KEYWEB_APP_ID,
       authorizationProvider,
       folderName: SHARED_FOLDER_NAME,
     }),
     // Which Drive file each dataset is, and which revision was last verified.
-    // Persisted, because re-deriving it means listing a folder the recipient
-    // of a share cannot list at all.
+    // Persisted, because the owner key trusted the first time must not change
+    // because the page was reloaded.
     registry: new IndexedDbSharedBackupRegistry({ databaseName: "keyweb-shared" }),
   });
 }

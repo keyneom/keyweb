@@ -222,7 +222,9 @@ export function ShareKeyring({
 
       <h1 className="screen-title">Share {keyring.name.value}</h1>
       <p className="screen-sub">
-        Everyone you share this keyring with sees every password in it, and any you add later.
+        Everyone you share this keyring with sees every password in it, and any you add later. They
+        won't see deleted ones, or what a password used to be: those are removed when they join, for
+        you as well.
       </p>
 
       {link !== null && (

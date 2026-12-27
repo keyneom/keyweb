@@ -1,5 +1,8 @@
 package app.keyweb.vault.kdbx
 
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import app.keyweb.vault.Fields
 import app.keyweb.vault.HISTORY_LIMIT
 import app.keyweb.vault.ItemField
@@ -58,6 +61,10 @@ data class KdbxEntry(
     val versions: List<KdbxVersion>,
     /** Files attached in KeePass, with their bytes. */
     val attachments: List<KdbxFileRef>,
+    /** Names of files it lists that have nothing in them. */
+    val unreadable: List<String> = emptyList(),
+    /** Files only an earlier version of it has. */
+    val pastFiles: Int = 0,
 )
 
 /**
@@ -124,7 +131,22 @@ data class KdbxFile(
     val oversized: List<KdbxOversized>,
     /** How many earlier versions came across, for the preview to report. */
     val versions: Int,
+    /** How many files come across, attached to how many bytes in all. */
+    val files: Int,
+    val fileBytes: Long,
+    /**
+     * Files an entry lists whose contents are empty or not in the database.
+     *
+     * Nothing can be done about them here, and they used to be left out
+     * without a word — which looks exactly like an import that lost them.
+     */
+    val unreadable: List<KdbxUnreadable>,
+    /** Files taken off an entry in KeePass, which it still keeps in an earlier version. */
+    val pastFiles: Int,
 )
+
+/** A file an entry names that has nothing in it to bring across. */
+data class KdbxUnreadable(val title: String, val name: String)
 
 /** A file too large to carry, named so its owner can keep their original. */
 data class KdbxOversized(val title: String, val name: String, val bytes: Int)
@@ -315,7 +337,9 @@ object KdbxReader {
             ?: throw KdbxException("This file has no entries in it.")
 
         // KDBX 3.1 keeps its files in the XML rather than an inner header.
-        val binaries = pool + readLegacyBinaries(document.documentElement)
+        // Before any entry is, because one can be locked with the running key
+        // the passwords use, and this is where it comes in the document.
+        val binaries = FilePool(pool + readLegacyBinaries(document.documentElement, stream))
 
         val recycleBin = document.documentElement
             ?.children("Meta")?.firstOrNull()
@@ -392,12 +416,52 @@ object KdbxReader {
             ungrouped = ungrouped,
             skipped = skipped,
             oversized = entries.flatMap { entry ->
-                entry.attachments.filter { it.data.isEmpty() }.map {
+                entry.attachments.filter { it.bytes > MAX_ATTACHMENT_BYTES }.map {
                     KdbxOversized(entry.title.ifEmpty { "Untitled" }, it.name, it.bytes)
                 }
             },
             versions = entries.sumOf { it.versions.size },
+            files = entries.sumOf { entry -> entry.attachments.count { it.data.isNotEmpty() } },
+            fileBytes = entries.sumOf { entry ->
+                entry.attachments.filter { it.data.isNotEmpty() }.sumOf { it.bytes.toLong() }
+            },
+            unreadable = entries.flatMap { entry ->
+                entry.unreadable.map { KdbxUnreadable(entry.title.ifEmpty { "Untitled" }, it) }
+            },
+            pastFiles = entries.sumOf { it.pastFiles },
         )
+    }
+
+    /**
+     * The files in the database, each made ready once.
+     *
+     * An entry with ten earlier versions points at its scan eleven times, and
+     * encoding it eleven times is how a phone runs out of memory reading a file
+     * that is not especially large.
+     */
+    private class FilePool(private val held: Map<String, ByteArray>) {
+        private val ready = mutableMapOf<String, KdbxFileRef>()
+
+        fun file(ref: String, name: String): KdbxFileRef? {
+            val bytes = held[ref] ?: return null
+            return ready.getOrPut(ref) { prepare(name, bytes) }.copy(name = name)
+        }
+
+        fun prepare(name: String, bytes: ByteArray): KdbxFileRef =
+            if (bytes.size > MAX_ATTACHMENT_BYTES) {
+                // Named but not carried. The vault is sealed and uploaded as
+                // one document, so the largest thing in it is paid for on
+                // every later change — refusing out loud beats a vault nobody
+                // can sync, and beats losing the file in silence.
+                KdbxFileRef(name = name, bytes = bytes.size, data = "", blobId = "")
+            } else {
+                KdbxFileRef(
+                    name = name,
+                    bytes = bytes.size,
+                    data = Base64.getEncoder().encodeToString(bytes),
+                    blobId = blobIdFor(bytes),
+                )
+            }
     }
 
     /**
@@ -409,8 +473,14 @@ object KdbxReader {
     /**
      * KDBX 3.1 keeps attached files in the XML, base64 and often gzipped,
      * under `<Meta><Binaries>` with an explicit ID per file.
+     *
+     * One marked protected is locked with the same running key as every
+     * protected string, and has to be unlocked even if nobody wants it. It was
+     * read as plain base64, which garbled the file and then every password in
+     * the database, since each one starts where the last left off. The import
+     * went ahead and said it had worked.
      */
-    private fun readLegacyBinaries(root: Element?): Map<String, ByteArray> {
+    private fun readLegacyBinaries(root: Element?, stream: InnerStream): Map<String, ByteArray> {
         val container = root?.children("Meta")?.firstOrNull()
             ?.children("Binaries")?.firstOrNull() ?: return emptyMap()
         return buildMap {
@@ -418,7 +488,10 @@ object KdbxReader {
                 val id = binary.getAttribute("ID")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
                 val raw = binary.textContent?.trim().orEmpty()
                 if (raw.isEmpty()) continue
-                val decoded = runCatching { Base64.getDecoder().decode(raw) }.getOrNull() ?: continue
+                var decoded = runCatching { Base64.getMimeDecoder().decode(raw) }.getOrNull() ?: continue
+                if (binary.getAttribute("Protected").equals("True", true)) {
+                    decoded = stream.decrypt(decoded)
+                }
                 val compressed = binary.getAttribute("Compressed").equals("True", true)
                 put(id, if (compressed) runCatching { gunzip(decoded) }.getOrDefault(decoded) else decoded)
             }
@@ -448,7 +521,7 @@ object KdbxReader {
         element: Element,
         path: List<String>,
         stream: InnerStream,
-        pool: Map<String, ByteArray>,
+        pool: FilePool,
     ): KdbxEntry? {
         val uuid = element.children("UUID").firstOrNull()?.textContent?.trim().orEmpty()
         val tags = element.children("Tags").firstOrNull()?.textContent?.trim().orEmpty()
@@ -466,10 +539,7 @@ object KdbxReader {
                 if (raw.isEmpty()) {
                     ""
                 } else {
-                    String(
-                        stream.decrypt(Base64.getDecoder().decode(raw)),
-                        Charsets.UTF_8,
-                    )
+                    readable(stream.decrypt(Base64.getDecoder().decode(raw)))
                 }
             } else {
                 raw
@@ -481,10 +551,15 @@ object KdbxReader {
         // Files attached to this entry, with their bytes. The entry names the
         // file and points at the pool by reference; the pool is the inner
         // header in KDBX 4 and `<Meta><Binaries>` in 3.1.
+        val unreadable = mutableListOf<String>()
         val attachments = element.children("Binary").mapNotNull { binary ->
             val name = binary.children("Key").firstOrNull()?.textContent?.trim()
                 ?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            val valueNode = binary.children("Value").firstOrNull() ?: return@mapNotNull null
+            val valueNode = binary.children("Value").firstOrNull()
+            if (valueNode == null) {
+                unreadable += name
+                return@mapNotNull null
+            }
 
             /*
              * Two shapes, both of which real files use.
@@ -499,26 +574,18 @@ object KdbxReader {
             val ref = valueNode.getAttribute("Ref")?.trim()?.takeIf { it.isNotEmpty() }
             val raw = valueNode.textContent?.trim().orEmpty()
             val isProtected = valueNode.getAttribute("Protected").equals("True", ignoreCase = true)
-            val bytes = when {
-                ref != null -> pool[ref]
-                raw.isEmpty() -> null
-                isProtected ->
-                    runCatching { stream.decrypt(Base64.getDecoder().decode(raw)) }.getOrNull()
-                else -> runCatching { Base64.getDecoder().decode(raw) }.getOrNull()
-            } ?: return@mapNotNull null
-            if (bytes.size > MAX_ATTACHMENT_BYTES) {
-                // Named but not carried. The vault is sealed and uploaded as
-                // one document, so the largest thing in it is paid for on
-                // every later change — refusing out loud beats a vault nobody
-                // can sync, and beats losing the file in silence.
-                KdbxFileRef(name = name, bytes = bytes.size, data = "", blobId = "")
+            val file = if (ref != null) {
+                pool.file(ref, name)
             } else {
-                KdbxFileRef(
-                    name = name,
-                    bytes = bytes.size,
-                    data = Base64.getEncoder().encodeToString(bytes),
-                    blobId = blobIdFor(bytes),
-                )
+                runCatching { Base64.getDecoder().decode(raw) }.getOrNull()
+                    ?.let { if (isProtected) stream.decrypt(it) else it }
+                    ?.let { pool.prepare(name, it) }
+            }
+            if (file == null || file.bytes == 0) {
+                unreadable += name
+                null
+            } else {
+                file
             }
         }
 
@@ -527,9 +594,11 @@ object KdbxReader {
         // noise. They are also worth keeping: an earlier password is what
         // somebody looks for when a change turns out to have been a mistake.
         val versions = mutableListOf<KdbxVersion>()
+        val pastFiles = mutableSetOf<String>()
         for (history in element.children("History")) {
             for (past in history.children("Entry")) {
                 val version = readEntry(past, path, stream, pool) ?: continue
+                version.attachments.mapTo(pastFiles) { it.blobId.ifEmpty { it.name } }
                 val at = past.children("Times").firstOrNull()
                     ?.children("LastModificationTime")?.firstOrNull()
                     ?.textContent?.trim().orEmpty()
@@ -555,7 +624,8 @@ object KdbxReader {
         // because "no title and no password so we dropped it" is how a secure
         // note full of account numbers disappears.
         if (title.isEmpty() && username.isEmpty() && password.isEmpty() && url.isEmpty() &&
-            note.isEmpty() && fields.isEmpty() && attachments.isEmpty() && versions.isEmpty()
+            note.isEmpty() && fields.isEmpty() && attachments.isEmpty() && versions.isEmpty() &&
+            unreadable.isEmpty()
         ) {
             return null
         }
@@ -575,6 +645,29 @@ object KdbxReader {
             protectedKeys = protectedKeys,
             versions = versions.sortedBy { it.atMs }.takeLast(HISTORY_LIMIT),
             attachments = attachments,
+            unreadable = unreadable,
+            pastFiles = (pastFiles - attachments.map { it.blobId.ifEmpty { it.name } }.toSet()).size,
+        )
+    }
+
+    /**
+     * Unlocked text, or a refusal.
+     *
+     * KeePass only ever writes valid text, so anything else means the running
+     * key has slipped and every value from here on is noise. Noise used to be
+     * imported as passwords; stopping leaves the vault as it was.
+     */
+    private fun readable(bytes: ByteArray): String = try {
+        Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes))
+            .toString()
+    } catch (cause: CharacterCodingException) {
+        throw KdbxException(
+            "Keyweb opened this file but couldn't make sense of the passwords in it, so nothing " +
+                "was brought in.",
+            cause,
         )
     }
 }

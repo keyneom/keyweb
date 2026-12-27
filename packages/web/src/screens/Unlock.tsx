@@ -135,13 +135,14 @@ export function Unlock({
                 ? `This Google account has a Keyweb backup, last changed ${whenChanged(
                     contents.backup.updatedAt,
                   )}. ${
-                    contents.backup.opensWithCode
-                      ? "Your recovery code opens it."
-                      : "It has no recovery copy, so only the device that made it can open it."
+                    contents.backup.opensWithCode === null
+                      ? "Your passkey opens it, or your recovery code if you wrote one down."
+                      : contents.backup.opensWithCode
+                        ? "Your recovery code opens it."
+                        : "It has no recovery copy, so only the device that made it can open it."
                   }`
                 : "This Google account has no Keyweb backup in it yet."}
-              {contents.sharedKeyrings.length > 0 &&
-                ` Shared with you: ${contents.sharedKeyrings.join(", ")}.`}
+              {contents.keyrings.length > 0 && ` Keyrings in it: ${contents.keyrings.join(", ")}.`}
             </em>
           </span>
         </div>

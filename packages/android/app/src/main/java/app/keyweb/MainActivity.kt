@@ -1,5 +1,6 @@
 package app.keyweb
 
+import android.accounts.AccountManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -59,8 +60,12 @@ import app.keyweb.ui.MultiShareSheet
 import app.keyweb.ui.FileViewerScreen
 import app.keyweb.vault.field
 import app.keyweb.ui.JoinShareScreen
+import app.keyweb.ui.PickedFile
 import app.keyweb.ui.KeyringsScreen
+import app.keyweb.ui.DeletedScreen
+import app.keyweb.ui.PasswordCheckScreen
 import app.keyweb.ui.ShareKeyringScreen
+import app.keyweb.data.GoogleAuthorizer
 import app.keyweb.data.SecretClipboard
 import app.keyweb.data.GrantBrowser
 import app.keyweb.ui.KeywebTheme
@@ -80,6 +85,8 @@ private sealed interface Route {
     data object Backup : Route
     data object Import : Route
     data object Scan : Route
+    data object Check : Route
+    data object Deleted : Route
     data class Share(val keyringId: String) : Route
     data class File(val itemId: String, val blobId: String) : Route
 }
@@ -276,6 +283,8 @@ private fun KeywebApp(
                         is Route.Backup -> "backup"
                         is Route.Import -> "import"
                         is Route.Scan -> "scan"
+                        is Route.Check -> "check"
+                        is Route.Deleted -> "deleted"
                         is Route.Share -> "share:${it.keyringId}"
                         is Route.File -> "file:${it.itemId}:${it.blobId}"
                     }
@@ -287,6 +296,8 @@ private fun KeywebApp(
                         it == "backup" -> Route.Backup
                         it == "import" -> Route.Import
                         it == "scan" -> Route.Scan
+                        it == "check" -> Route.Check
+                        it == "deleted" -> Route.Deleted
                         it.startsWith("share:") -> Route.Share(it.removePrefix("share:"))
                         it.startsWith("file:") -> {
                             val rest = it.removePrefix("file:")
@@ -300,6 +311,8 @@ private fun KeywebApp(
                 },
             ),
         ) { mutableStateOf<Route>(Route.List) }
+        /** Closing a password goes back to the check, when that is where it was opened. */
+        var openedFromCheck by rememberSaveable { mutableStateOf(false) }
 
         // Google's consent screen arrives as an IntentSender the ViewModel
         // cannot launch itself. Whatever it returns -- approved, declined, or
@@ -310,6 +323,13 @@ private fun KeywebApp(
         ) { viewModel.consentHandled() }
         LaunchedEffect(consent) {
             consent?.let { consentLauncher.launch(IntentSenderRequest.Builder(it).build()) }
+        }
+
+        val chooseAccount = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartActivityForResult(),
+        ) { result ->
+            result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
+                ?.let(viewModel::useGoogleAccount)
         }
 
         val snackbar = remember { SnackbarHostState() }
@@ -325,14 +345,23 @@ private fun KeywebApp(
          * saved out. Held beside the launchers because the result arrives
          * later, from the system, with nothing but a Uri attached.
          */
-        var attaching by remember { mutableStateOf<String?>(null) }
+        var attaching by rememberSaveable { mutableStateOf<String?>(null) }
+        // What has been picked on the edit form and not saved yet.
+        var picked by remember { mutableStateOf(listOf<PickedFile>()) }
         var saving by remember { mutableStateOf<String?>(null) }
-        val pickFile = rememberLauncherForActivityResult(
-            ActivityResultContracts.GetContent(),
-        ) { uri ->
+        val pickFiles = rememberLauncherForActivityResult(
+            ActivityResultContracts.GetMultipleContents(),
+        ) { uris ->
             val itemId = attaching
             attaching = null
-            if (uri != null && itemId != null) viewModel.attachFile(itemId, uri)
+            if (itemId != null) {
+                viewModel.attachFiles(itemId, uris)
+            } else {
+                picked = picked + uris.map { uri ->
+                    val (name, bytes) = viewModel.describePicked(uri)
+                    PickedFile(uri, name, bytes)
+                }
+            }
         }
         val saveFile = rememberLauncherForActivityResult(
             ActivityResultContracts.CreateDocument("application/octet-stream"),
@@ -485,6 +514,8 @@ private fun KeywebApp(
                     route = when (val current = route) {
                         is Route.Edit ->
                             current.itemId?.let { Route.Detail(it) } ?: Route.List
+                        is Route.Detail -> if (openedFromCheck) Route.Check else Route.List
+                        is Route.Check, Route.Deleted -> Route.Settings
                         else -> Route.List
                     }
                 }
@@ -547,7 +578,7 @@ private fun KeywebApp(
                         items = ui.items,
                         status = ui.status,
                         backupConfigured = ui.backupConfigured,
-                        onOpen = { route = Route.Detail(it) },
+                        onOpen = { openedFromCheck = false; route = Route.Detail(it) },
                         onAdd = { route = Route.Edit(null) },
                         onKeyrings = { route = Route.Keyrings },
                         onSettings = { route = Route.Settings },
@@ -562,6 +593,7 @@ private fun KeywebApp(
                         onAddPasskey = viewModel::addPasskeyToBackup,
                         backupFiles = ui.backupFiles,
                         onChooseBackupFile = viewModel::chooseBackupFile,
+                        notArrived = ui.notArrived,
                         onDeleteMany = viewModel::deleteItems,
                         onMoveMany = viewModel::moveItems,
                         currentVersion = BuildConfig.VERSION_NAME,
@@ -605,11 +637,11 @@ private fun KeywebApp(
                                 onBack = ::goBack,
                                 onEdit = { route = Route.Edit(item.id) },
                                 onDelete = {
-                                    viewModel.deleteItem(item.id) { route = Route.List }
+                                    viewModel.deleteItem(item.id) { goBack() }
                                 },
                                 onCopy = ::copy,
                                 onOpenFile = { route = Route.File(item.id, it) },
-                                onAttachFile = { attaching = item.id; pickFile.launch("*/*") },
+                                onAttachFile = { attaching = item.id; pickFiles.launch("*/*") },
                                 onRemoveFile = { viewModel.removeAttachment(item.id, it) },
                                 onRestore = { field, value ->
                                     viewModel.restoreValue(item.id, field, value)
@@ -632,13 +664,19 @@ private fun KeywebApp(
                         )
                     }
 
-                    is Route.Edit -> ItemEditScreen(
+                    is Route.Edit -> {
+                        // Whatever was picked belongs to this visit to the form.
+                        DisposableEffect(current.itemId) { onDispose { picked = emptyList() } }
+                        ItemEditScreen(
                         item = current.itemId?.let { ui.vault.items[it] },
                         state = ui.vault,
                         defaultKeyringId = firstKeyring,
                         savedRules = ui.savedRules,
                         lastRules = ui.lastRules,
                         onBack = ::goBack,
+                        picked = picked,
+                        onPickFiles = { attaching = null; pickFiles.launch("*/*") },
+                        onUnpick = { file -> picked = picked - file },
                         onSave = { itemId, keyringId, fields ->
                             /*
                              * To the password, not back to the list.
@@ -652,14 +690,15 @@ private fun KeywebApp(
                              * to, which is indistinguishable from it not
                              * having been saved.
                              */
-                            viewModel.saveItem(itemId, keyringId, fields) { saved ->
+                            viewModel.saveItem(itemId, keyringId, fields, picked.map { it.uri }) { saved ->
                                 route = Route.Detail(saved)
                             }
                         },
                         onSaveRules = viewModel::saveRules,
                         onRulesUsed = viewModel::rememberLastRules,
                         readOnlyKeyrings = ui.readOnlyKeyrings,
-                    )
+                        )
+                    }
 
                     is Route.Keyrings -> KeyringsScreen(
                         state = ui.vault,
@@ -740,6 +779,8 @@ private fun KeywebApp(
                         onShowSharingKey = viewModel::showSharingKey,
                         onBackup = { route = Route.Backup },
                         onScanCodes = { route = Route.Scan },
+                        onCheck = { route = Route.Check },
+                        onDeleted = { route = Route.Deleted },
                         onLock = {
                             viewModel.lock()
                             route = Route.List
@@ -771,6 +812,25 @@ private fun KeywebApp(
                             route = Route.Import
                         },
                     )
+
+                    is Route.Check -> PasswordCheckScreen(
+                        state = ui.vault,
+                        onOpen = { openedFromCheck = true; route = Route.Detail(it) },
+                        onBack = ::goBack,
+                    )
+
+                    is Route.Deleted -> {
+                        // Again whenever the vault changes, which a sync can do at any moment.
+                        LaunchedEffect(ui.vault) { viewModel.loadDeleted() }
+                        DeletedScreen(
+                            state = ui.vault,
+                            deleted = ui.deleted,
+                            readOnlyKeyrings = ui.readOnlyKeyrings,
+                            onBringBack = viewModel::bringBack,
+                            onForget = viewModel::forgetDeleted,
+                            onBack = ::goBack,
+                        )
+                    }
 
                     is Route.Scan -> ScanScreen(
                         scan = ui.scan,
@@ -820,7 +880,17 @@ private fun KeywebApp(
                             viewModel.dismissBackupError()
                             goBack()
                         },
-                        onStart = viewModel::setUpBackup,
+                        empty = ui.items.isEmpty(),
+                        onStart = { viewModel.setUpBackup() },
+                        onStartNew = { viewModel.setUpBackup(startNew = true) },
+                        onOtherAccount = {
+                            chooseAccount.launch(
+                                AccountManager.newChooseAccountIntent(
+                                    null, null, arrayOf(GoogleAuthorizer.GOOGLE_ACCOUNT),
+                                    null, null, null, null,
+                                ),
+                            )
+                        },
                         onUseExistingCode = viewModel::useExistingCode,
                         onCodeWrittenDown = {
                             viewModel.codeWrittenDown()

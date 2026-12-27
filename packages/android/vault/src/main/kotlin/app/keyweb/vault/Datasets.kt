@@ -66,12 +66,41 @@ fun sandboxDataset(
         // An item this vault already holds on a different keyring is ours,
         // not theirs. Merging the two would let a later HLC on their copy
         // rebind the register and route the next save into their file.
-        ours == null || ours.keyring.value == localKeyringId
+        //
+        // The scrubbed record a password leaves behind when it moves out is
+        // not holding it. Every keyring gets its own document, so the vault is
+        // full of those, and treating them as passwords to protect hid each
+        // one the first time somebody moved it to another keyring.
+        ours == null || ours.keyring.value == localKeyringId || ours.isEmptied()
     }
     return VaultState(
         items = items,
         keyrings = if (keyring != null) mapOf(keyringId to keyring) else emptyMap(),
     )
+}
+
+/**
+ * Which of two documents' copies of one item to show.
+ *
+ * Copies on the *same* keyring are one record that two documents happen to
+ * hold, and merge. Copies on different keyrings are a password that moved, and
+ * those must never be blended: the documents may belong to different people,
+ * and a record made of both would put a private value on somebody else's
+ * keyring, to be sent to them by the next save. So one is chosen whole.
+ *
+ * A live copy beats a deleted one whatever their times, because "deleted" here
+ * says only that this document no longer has it. Between two live copies the
+ * later arrival wins, which is what an interrupted move leaves.
+ */
+private fun chooseCopy(held: ItemRecord, arriving: ItemRecord): ItemRecord = when {
+    held.keyring.value == arriving.keyring.value ->
+        mergeVaults(
+            VaultState(items = mapOf(held.id to held)),
+            VaultState(items = mapOf(held.id to arriving)),
+        ).items.getValue(held.id)
+    held.deleted.value != arriving.deleted.value -> if (held.deleted.value) arriving else held
+    arriving.keyring.ts > held.keyring.ts -> arriving
+    else -> held
 }
 
 /**
@@ -112,13 +141,21 @@ fun composeVault(vault: VaultState, datasets: Map<String, VaultState>): VaultSta
     for (id in datasets.keys.sorted()) {
         val keyringId = expected[id] ?: continue
         val sourceId = sourceKeyringId(vault.keyrings[keyringId], keyringId)
-        composed = mergeVaults(
-            composed,
-            presentAs(
-                sandboxDataset(sourceId, datasets.getValue(id), vault, keyringId),
-                sourceId,
-                keyringId,
-            ),
+        val arriving = presentAs(
+            sandboxDataset(sourceId, datasets.getValue(id), vault, keyringId),
+            sourceId,
+            keyringId,
+        )
+        val items = composed.items.toMutableMap()
+        for ((itemId, item) in arriving.items) {
+            items[itemId] = items[itemId]?.let { chooseCopy(it, item) } ?: item
+        }
+        composed = VaultState(
+            items = items,
+            keyrings = mergeVaults(
+                VaultState(keyrings = composed.keyrings),
+                VaultState(keyrings = arriving.keyrings),
+            ).keyrings,
         )
     }
     // Bindings are this device's record of where items live. Restore them
@@ -153,3 +190,20 @@ fun boundDatasets(vault: VaultState): List<DatasetBinding> =
             datasetOf(keyring)?.let { DatasetBinding(keyring.id, it) }
         }
         .sortedBy { it.datasetId }
+
+/**
+ * Documents of keyrings that were deleted, and that no live keyring uses.
+ *
+ * Deleting a keyring used to be the last anybody heard of its document. The
+ * deletions were written into it here and never sent, because only documents
+ * of live keyrings were synced, so the file in Drive went on holding every
+ * password in it.
+ */
+fun deletedDatasets(vault: VaultState): List<DatasetBinding> {
+    val inUse = boundDatasets(vault).map { it.datasetId }.toSet()
+    return vault.keyrings.values
+        .filter { it.deleted.value }
+        .mapNotNull { keyring -> datasetOf(keyring)?.let { DatasetBinding(keyring.id, it) } }
+        .filter { it.datasetId !in inUse }
+        .sortedBy { it.datasetId }
+}

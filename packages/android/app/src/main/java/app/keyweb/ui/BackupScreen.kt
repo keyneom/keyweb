@@ -47,7 +47,11 @@ fun BackupScreen(
     backup: BackupUiState,
     lastBackedUp: String?,
     onBack: () -> Unit,
+    /** Nothing is saved on this phone, so it is likelier returning than starting. */
+    empty: Boolean,
     onStart: () -> Unit,
+    onStartNew: () -> Unit,
+    onOtherAccount: () -> Unit,
     onUseExistingCode: (String) -> Unit,
     onCodeWrittenDown: () -> Unit,
 ) {
@@ -82,13 +86,21 @@ fun BackupScreen(
             when (backup.stage) {
                 BackupStage.OFF, BackupStage.CONNECTING -> Intro(
                     busy = backup.stage == BackupStage.CONNECTING || backup.busy,
+                    empty = empty,
                     onStart = onStart,
+                    muted = muted,
+                )
+
+                BackupStage.NOTHING_THERE -> NothingThere(
+                    onOtherAccount = onOtherAccount,
+                    onStartNew = onStartNew,
                     muted = muted,
                 )
 
                 BackupStage.NEEDS_CODE -> ExistingCode(
                     busy = backup.busy,
                     onSubmit = onUseExistingCode,
+                    onUsePasskey = onStart.takeIf { backup.passkeyWouldDo },
                     muted = muted,
                 )
 
@@ -107,11 +119,25 @@ fun BackupScreen(
 }
 
 @Composable
-private fun Intro(busy: Boolean, onStart: () -> Unit, muted: androidx.compose.ui.graphics.Color) {
-    Text("Back up your passwords", style = MaterialTheme.typography.titleLarge)
+private fun Intro(
+    busy: Boolean,
+    empty: Boolean,
+    onStart: () -> Unit,
+    muted: androidx.compose.ui.graphics.Color,
+) {
     Text(
-        "Keyweb keeps a copy in your own Google Drive, so if this phone is lost " +
-            "or broken you can get your passwords back.",
+        if (empty) "Connect your Google account" else "Back up your passwords",
+        style = MaterialTheme.typography.titleLarge,
+    )
+    Text(
+        if (empty) {
+            "If you've used Keyweb before, your passwords come back, along with any " +
+                "keyrings shared with you. Use the same Google account as last time. " +
+                "If you're new, Keyweb starts keeping a copy in your own Google Drive."
+        } else {
+            "Keyweb keeps a copy in your own Google Drive, so if this phone is lost " +
+                "or broken you can get your passwords back."
+        },
         color = muted,
         modifier = Modifier.padding(top = 6.dp, bottom = 18.dp),
     )
@@ -125,7 +151,7 @@ private fun Intro(busy: Boolean, onStart: () -> Unit, muted: androidx.compose.ui
     )
     StatusLine(
         Tone.CALM,
-        "You'll get a recovery code.",
+        if (empty) "New to Keyweb? You'll get a recovery code." else "You'll get a recovery code.",
         "A short code to write down and keep somewhere safe. It's how you get " +
             "back in if you ever lose this phone.",
         Modifier.padding(bottom = 20.dp),
@@ -135,7 +161,7 @@ private fun Intro(busy: Boolean, onStart: () -> Unit, muted: androidx.compose.ui
         CircularProgressIndicator(Modifier.padding(vertical = 8.dp))
         Text("Connecting to Google…", color = muted)
     } else {
-        PrimaryButton("Turn on backup", onStart, Modifier.fillMaxWidth())
+        PrimaryButton(if (empty) "Connect" else "Turn on backup", onStart, Modifier.fillMaxWidth())
         Text(
             "Google will ask you to choose an account and allow Keyweb to use Drive.",
             color = muted,
@@ -145,10 +171,37 @@ private fun Intro(busy: Boolean, onStart: () -> Unit, muted: androidx.compose.ui
     }
 }
 
+/**
+ * The account has nothing of Keyweb's in it, and nor has the phone.
+ *
+ * Starting a backup here used to be automatic. Somebody with two accounts who
+ * let Google pick the wrong one was handed a new recovery code and an empty
+ * vault, which looks exactly like their passwords being gone.
+ */
+@Composable
+private fun NothingThere(
+    onOtherAccount: () -> Unit,
+    onStartNew: () -> Unit,
+    muted: androidx.compose.ui.graphics.Color,
+) {
+    Text("There's no Keyweb backup in this account", style = MaterialTheme.typography.titleLarge)
+    Text(
+        "If you've used Keyweb before, it was with a different Google account. Nothing " +
+            "is lost: choose that account and your passwords come back.",
+        color = muted,
+        modifier = Modifier.padding(top = 6.dp, bottom = 18.dp),
+    )
+    PrimaryButton("Choose another account", onOtherAccount, Modifier.fillMaxWidth())
+    Spacer(Modifier.height(8.dp))
+    SecondaryButton("I'm new, start a backup here", onStartNew, Modifier.fillMaxWidth())
+}
+
 @Composable
 private fun ExistingCode(
     busy: Boolean,
     onSubmit: (String) -> Unit,
+    /** Try the passkey again. Null when a passkey wouldn't open this backup. */
+    onUsePasskey: (() -> Unit)?,
     muted: androidx.compose.ui.graphics.Color,
 ) {
     var typed by remember { mutableStateOf("") }
@@ -186,6 +239,20 @@ private fun ExistingCode(
         Modifier.fillMaxWidth(),
         enabled = !busy && typed.isNotBlank(),
     )
+
+    if (onUsePasskey != null) {
+        StatusLine(
+            Tone.CALM,
+            "Your passkey opens it too.",
+            "It's the one you used for Keyweb before, kept by the password manager you saved " +
+                "it in. If that's on this phone, you don't need the code.",
+            Modifier.padding(top = 20.dp),
+            actionLabel = "Try the passkey again",
+            onAction = onUsePasskey,
+            actionEnabled = !busy,
+        )
+        return
+    }
 
     // Said plainly rather than hidden, because the alternative -- minting a new
     // code here -- would quietly stop the written-down one from working.

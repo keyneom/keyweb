@@ -1,7 +1,9 @@
 import {
   datasetOf,
   emptyVault,
+  isEmptied,
   sourceKeyringId,
+  type ItemRecord,
   type KeyringRecord,
   type VaultState,
 } from "./model.js";
@@ -85,13 +87,44 @@ export function sandboxDataset(
       // An item this vault already holds on a different keyring is ours, not
       // theirs. Merging the two would let a later HLC on their copy rebind
       // the register and route the next save into their file.
-      return !ours || ours.keyring.value === localKeyringId;
+      //
+      // The scrubbed record a password leaves behind when it moves out is not
+      // holding it. Every keyring gets its own document, so the vault is full
+      // of those, and treating them as passwords to protect hid each one the
+      // first time somebody moved it to another keyring.
+      return !ours || ours.keyring.value === localKeyringId || isEmptied(ours);
     }),
   );
   return {
     keyrings: keyring ? { [keyringId]: keyring } : {},
     items,
   };
+}
+
+/**
+ * Which of two documents' copies of one item to show.
+ *
+ * Copies on the *same* keyring are one record that two documents happen to
+ * hold, and merge. Copies on different keyrings are a password that moved, and
+ * those must never be blended: the documents may belong to different people,
+ * and a record made of both would put a private value on somebody else's
+ * keyring, to be sent to them by the next save. So one is chosen whole.
+ *
+ * A live copy beats a deleted one whatever their times, because "deleted"
+ * here says only that this document no longer has it. Between two live copies
+ * the later arrival wins, which is what an interrupted move leaves.
+ */
+function chooseCopy(held: ItemRecord, arriving: ItemRecord): ItemRecord {
+  if (held.keyring.value === arriving.keyring.value) {
+    return mergeVaults(
+      { items: { [held.id]: held }, keyrings: {} },
+      { items: { [held.id]: arriving }, keyrings: {} },
+    ).items[held.id]!;
+  }
+  if (held.deleted.value !== arriving.deleted.value) {
+    return held.deleted.value ? arriving : held;
+  }
+  return arriving.keyring.ts > held.keyring.ts ? arriving : held;
 }
 
 /**
@@ -138,10 +171,23 @@ export function composeVault(
     const keyringId = expected.get(id);
     if (!keyringId) continue;
     const sourceId = sourceKeyringId(vault.keyrings[keyringId], keyringId);
-    composed = mergeVaults(
-      composed,
-      presentAs(sandboxDataset(sourceId, datasets.get(id)!, vault, keyringId), sourceId, keyringId),
+    const arriving = presentAs(
+      sandboxDataset(sourceId, datasets.get(id)!, vault, keyringId),
+      sourceId,
+      keyringId,
     );
+    const items = { ...composed.items };
+    for (const [itemId, item] of Object.entries(arriving.items)) {
+      const held = items[itemId];
+      items[itemId] = held ? chooseCopy(held, item) : item;
+    }
+    composed = {
+      items,
+      keyrings: mergeVaults(
+        { items: {}, keyrings: composed.keyrings },
+        { items: {}, keyrings: arriving.keyrings },
+      ).keyrings,
+    };
   }
   // Bindings are this device's record of where items live. Restore them from
   // the vault after the merge so a later register in a shared file cannot
@@ -180,6 +226,25 @@ export function boundDatasets(vault: VaultState): { keyringId: string; datasetId
     .flatMap((keyring) => {
       const datasetId = datasetOf(keyring);
       return datasetId ? [{ keyringId: keyring.id, datasetId }] : [];
+    })
+    .sort((a, b) => a.datasetId.localeCompare(b.datasetId));
+}
+
+/**
+ * Documents of keyrings that were deleted, and that no live keyring uses.
+ *
+ * Deleting a keyring used to be the last anybody heard of its document. The
+ * deletions were written into it here and never sent, because only documents
+ * of live keyrings were synced, so the file in Drive went on holding every
+ * password in it.
+ */
+export function deletedDatasets(vault: VaultState): { keyringId: string; datasetId: string }[] {
+  const inUse = new Set(boundDatasets(vault).map((binding) => binding.datasetId));
+  return Object.values(vault.keyrings)
+    .filter((keyring) => keyring.deleted.value)
+    .flatMap((keyring) => {
+      const datasetId = datasetOf(keyring);
+      return datasetId && !inUse.has(datasetId) ? [{ keyringId: keyring.id, datasetId }] : [];
     })
     .sort((a, b) => a.datasetId.localeCompare(b.datasetId));
 }

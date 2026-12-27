@@ -82,10 +82,6 @@ class KeywebCredentialService : CredentialProviderService() {
              * is what the matching rules work from.
              */
             putExtra(
-                CredentialUnlockActivity.EXTRA_ORIGIN,
-                request.callingAppInfo?.packageName,
-            )
-            putExtra(
                 CredentialUnlockActivity.EXTRA_PACKAGE,
                 request.callingAppInfo?.packageName,
             )

@@ -1,5 +1,6 @@
 package app.keyweb.data
 
+import android.accounts.Account
 import android.content.Context
 import android.content.IntentSender
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
@@ -24,7 +25,11 @@ import kotlinx.coroutines.sync.withLock
  * own cache: `authorize` returns silently once consent exists, so asking every
  * time costs nothing and never serves a stale token.
  */
-class GoogleAuthorizer(context: Context) {
+class GoogleAuthorizer(
+    context: Context,
+    /** The address of the account somebody chose, or null to let Google ask. */
+    private val account: () -> String? = { null },
+) {
 
     private val client = Identity.getAuthorizationClient(context.applicationContext)
 
@@ -42,11 +47,11 @@ class GoogleAuthorizer(context: Context) {
 
     class NotSignedIn(message: String) : Exception(message)
 
-    private val request: AuthorizationRequest by lazy {
+    private fun request(): AuthorizationRequest =
         AuthorizationRequest.builder()
             .setRequestedScopes(SCOPES.map(::Scope))
+            .apply { account()?.let { setAccount(Account(it, GOOGLE_ACCOUNT)) } }
             .build()
-    }
 
     /**
      * The current access token, asking for consent only when there is none.
@@ -57,7 +62,7 @@ class GoogleAuthorizer(context: Context) {
      */
     suspend fun accessToken(): String = gate.withLock {
         val result = suspendCancellableCoroutine { continuation ->
-            client.authorize(request)
+            client.authorize(request())
                 .addOnSuccessListener { continuation.resume(it) }
                 .addOnFailureListener {
                     continuation.resumeWithException(
@@ -82,6 +87,8 @@ class GoogleAuthorizer(context: Context) {
         }
 
     companion object {
+        const val GOOGLE_ACCOUNT = "com.google"
+
         /**
          * Both scopes, for the reasons recorded in `docs/google-setup.md`.
          *

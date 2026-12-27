@@ -73,6 +73,20 @@ the import names the file and its size so its owner keeps the original.
 remote content, and displaying one from a vault would run somebody else's
 markup inside the page holding every password. It downloads like anything else.
 
+**A phone splits big ones up.** Android's database can write a row of more than
+about 2 MB and then never read it again, so a vault with a few scans in it saved
+perfectly and could not be opened the next time. Large values are kept in pieces
+beside the vault now, and a vault already in that state opens and is put right.
+
+**Several at a time, and before the password is saved.** Files can be picked
+while adding or editing, and go in with the same write as everything else, so a
+crash can't leave a password naming a file that was never stored.
+
+**An import says what it found.** The number of files and their total size, any
+that are too big, any the KeePass file lists with nothing in them, and how many
+are only in its history. It used to mention files only when one was too big, so
+an import that had left some out looked the same as one that hadn't.
+
 ## What is left
 
 **Upload granularity.** Editing a password in a vault with 10 MB attached

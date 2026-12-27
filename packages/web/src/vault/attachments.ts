@@ -1,3 +1,4 @@
+import type { AttachedFile } from "@keyweb/vault-core";
 import { blobIdFor, MAX_ATTACHMENT_BYTES } from "./keepass";
 
 /**
@@ -21,17 +22,24 @@ export class FileTooBig extends Error {
   }
 }
 
-export type PreparedFile = {
-  blobId: string;
-  name: string;
-  type: string;
-  data: string;
-  bytes: number;
-};
+/**
+ * Why this file can't be kept, or null when it can.
+ *
+ * Asked when a file is picked, so the answer comes while somebody is still
+ * looking at the file rather than when they press Save. An empty one is
+ * refused because a file with no bytes is stored exactly like one whose bytes
+ * have not arrived yet.
+ */
+export function whyNot(file: File): Error | null {
+  if (file.size > MAX_ATTACHMENT_BYTES) return new FileTooBig(file.name, file.size);
+  if (file.size === 0) return new Error(`There is nothing in ${file.name}, so there is nothing to keep.`);
+  return null;
+}
 
 /** Read a picked file and content-address it, ready to attach. */
-export async function prepareFile(file: File): Promise<PreparedFile> {
-  if (file.size > MAX_ATTACHMENT_BYTES) throw new FileTooBig(file.name, file.size);
+export async function prepareFile(file: File): Promise<AttachedFile> {
+  const problem = whyNot(file);
+  if (problem) throw problem;
   const bytes = new Uint8Array(await file.arrayBuffer());
   return {
     blobId: await blobIdFor(bytes),

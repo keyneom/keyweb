@@ -14,6 +14,21 @@ import com.keyneom.synckit.sharing.ProtectedSharingIdentityResult
 import com.keyneom.synckit.sharing.ProtectedSharingIdentityV1
 import com.keyneom.synckit.sharing.SharingIdentity
 
+/** A record just made, with the key it was wrapped in. */
+class WrappedIdentity(val result: ProtectedSharingIdentityResult, val key: ByteArray)
+
+/** Where the key around a sharing identity comes from. Each call asks the person. */
+interface SharingKeySource {
+    /** The wrapping key for a record that already exists. */
+    suspend fun keyFor(record: ProtectedSharingIdentityV1): ByteArray
+
+    /** A new identity, wrapped with a passkey made for it. */
+    suspend fun create(appId: String): WrappedIdentity
+
+    /** The same keypair, wrapped with a new passkey. */
+    suspend fun wrap(appId: String, identity: SharingIdentity): WrappedIdentity
+}
+
 /**
  * The key this person's sharing identity is wrapped with, from their passkey.
  *
@@ -41,7 +56,7 @@ import com.keyneom.synckit.sharing.SharingIdentity
  * different keys from the same passkey, which looks exactly like the passkey
  * being wrong.
  */
-class SharingPasskey(private val host: () -> Activity?) {
+class SharingPasskey(private val host: () -> Activity?) : SharingKeySource {
 
     private object UnusedCodec : SyncCodec<Unit> {
         override fun serialize(value: Unit): ByteArray = ByteArray(0)
@@ -75,8 +90,7 @@ class SharingPasskey(private val host: () -> Activity?) {
     private fun activity(): Activity =
         host() ?: throw IllegalStateException("Open Keyweb and unlock it first.")
 
-    /** The wrapping key for a record that already exists. */
-    suspend fun keyFor(record: ProtectedSharingIdentityV1): ByteArray =
+    override suspend fun keyFor(record: ProtectedSharingIdentityV1): ByteArray =
         provider.unlockMetadata(
             activity(),
             V1KeyMetadata(
@@ -87,11 +101,7 @@ class SharingPasskey(private val host: () -> Activity?) {
             ),
         )
 
-    /** A new identity, wrapped with a passkey made for it. */
-    suspend fun create(appId: String): ProtectedSharingIdentityResult {
-        val created = provider.create(activity(), "Keyweb sharing")
-        return ProtectedSharingIdentityCrypto.create(appId, created.metadata, created.key, null)
-    }
+    override suspend fun create(appId: String): WrappedIdentity = make(appId, null)
 
     /**
      * The same keypair, wrapped with the passkey instead of the printed code.
@@ -100,14 +110,18 @@ class SharingPasskey(private val host: () -> Activity?) {
      * everyone this vault has shared with has pinned. A fresh one would leave
      * them trusting a key nobody holds.
      */
-    suspend fun wrap(appId: String, identity: SharingIdentity): ProtectedSharingIdentityResult {
+    override suspend fun wrap(appId: String, identity: SharingIdentity): WrappedIdentity =
+        make(appId, identity)
+
+    private suspend fun make(appId: String, identity: SharingIdentity?): WrappedIdentity {
         val created = provider.create(activity(), "Keyweb sharing")
-        return ProtectedSharingIdentityCrypto.create(
+        val result = ProtectedSharingIdentityCrypto.create(
             appId,
             created.metadata,
             created.key,
             identity,
         )
+        return WrappedIdentity(result, created.key)
     }
 
     fun clear() = provider.clear()

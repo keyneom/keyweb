@@ -65,6 +65,7 @@ import app.keyweb.vault.PasswordRules
 import app.keyweb.vault.SavedRules
 import app.keyweb.vault.ItemField
 import app.keyweb.vault.ItemRecord
+import app.keyweb.vault.attachments
 import app.keyweb.vault.KeyringRecord
 import app.keyweb.vault.SyncStatus
 import app.keyweb.vault.Totp
@@ -140,6 +141,8 @@ fun VaultListScreen(
     /** Vault files to choose between, when the account holds more than one. */
     backupFiles: List<BackupFileChoice> = emptyList(),
     onChooseBackupFile: (String) -> Unit = {},
+    /** Keyrings on the list whose passwords have never reached this phone. */
+    notArrived: Set<String> = emptySet(),
     onDeleteMany: (List<String>) -> Unit,
     onMoveMany: (List<String>, String) -> Unit,
     /** This build's version, so the update notice knows what to compare. */
@@ -430,7 +433,23 @@ fun VaultListScreen(
                 onAddPasskey = onAddPasskey,
                 backupFiles = backupFiles,
                 onChooseBackupFile = onChooseBackupFile,
+                empty = items.isEmpty(),
             )
+
+            // An empty keyring and one that never arrived look the same, and
+            // only one of them is something to do anything about.
+            state.keyrings.values
+                .filter { it.id in notArrived && !it.deleted.value && (ring == null || ring == it.id) }
+                .forEach { waiting ->
+                    StatusLine(
+                        Tone.ATTENTION,
+                        "${waiting.name.value} hasn't reached this phone.",
+                        "Its passwords are in a file Keyweb can't open from this Google account. " +
+                            "If somebody shared it with you, ask them for a new link. If it's " +
+                            "yours, open Keyweb on a device that still shows its passwords.",
+                        Modifier.padding(bottom = 10.dp),
+                    )
+                }
 
             /*
              * Where you are, and the way back up.
@@ -717,7 +736,17 @@ fun ItemDetailScreen(
                 AlertDialog(
                     onDismissRequest = { confirmingDelete = false },
                     title = { Text("Delete $title?") },
-                    text = { Text("This cannot be undone on this phone, and it syncs.") },
+                    text = {
+                        Text(
+                            "You can bring it back from Settings, under Recently deleted." +
+                                if (item.attachments().isEmpty()) {
+                                    ""
+                                } else {
+                                    " The files on it are deleted for good, so save any you " +
+                                        "want first."
+                                },
+                        )
+                    },
                     confirmButton = {
                         TextButton(onClick = {
                             confirmingDelete = false
@@ -1022,6 +1051,10 @@ fun ItemEditScreen(
      * say so before the typing than after it.
      */
     readOnlyKeyrings: Set<String> = emptySet(),
+    /** Files picked here, which go in with everything else when it is saved. */
+    picked: List<PickedFile> = emptyList(),
+    onPickFiles: () -> Unit = {},
+    onUnpick: (PickedFile) -> Unit = {},
 ) {
     var title by remember { mutableStateOf(item?.field(Fields.TITLE).orEmpty()) }
     var username by remember { mutableStateOf(item?.field(Fields.USERNAME).orEmpty()) }
@@ -1152,6 +1185,8 @@ fun ItemEditScreen(
 
             EditField("Website", url, { url = it }, "chase.com")
             EditField("Note", note, { note = it }, "Anything you want to remember")
+
+            PickedFilesSection(item?.attachments().orEmpty(), picked, onPickFiles, onUnpick)
 
             Text(
                 "Which keyring?",
@@ -1523,11 +1558,16 @@ fun KeyringsScreen(
                         },
                         text = {
                             Text(
-                                if (count > 0) {
-                                    "The passwords in it are deleted too. This cannot be " +
-                                        "undone on this device."
-                                } else {
-                                    "This keyring is empty. This cannot be undone on this device."
+                                when {
+                                    keyringId in sharedKeyrings ->
+                                        "It goes from your Keyweb, on all your devices. The " +
+                                            "people you share it with keep it, and you can't " +
+                                            "bring it back yourself."
+                                    count > 0 ->
+                                        "You can bring the passwords back from Settings, under " +
+                                            "Recently deleted. Any files on them are deleted " +
+                                            "for good."
+                                    else -> "This keyring is empty."
                                 },
                             )
                         },
@@ -1608,6 +1648,8 @@ fun SettingsScreen(
     onBackup: () -> Unit,
     onImport: () -> Unit,
     onScanCodes: () -> Unit = {},
+    onCheck: () -> Unit = {},
+    onDeleted: () -> Unit = {},
     onLock: () -> Unit = {},
     lockAfter: LockAfter = LockAfter.DEFAULT,
     onLockAfter: (LockAfter) -> Unit = {},
@@ -1684,6 +1726,17 @@ fun SettingsScreen(
                     SecondaryButton("Show my sharing key", onShowSharingKey)
                 }
             }
+
+            Spacer(Modifier.height(24.dp))
+            Text("Look after your passwords", style = MaterialTheme.typography.labelLarge)
+            Text(
+                "Find the ones worth changing, or get back one you deleted.",
+                color = statusColors.muted,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(bottom = 8.dp),
+            )
+            SecondaryButton("Check my passwords", onCheck, Modifier.padding(bottom = 8.dp))
+            SecondaryButton("Recently deleted", onDeleted)
 
             Spacer(Modifier.height(24.dp))
             Text("Coming from another password app", style = MaterialTheme.typography.labelLarge)
@@ -2091,7 +2144,12 @@ private fun SelectionActions(
         AlertDialog(
             onDismissRequest = onCancel,
             title = { Text("Delete $count password$plural?") },
-            text = { Text("This cannot be undone on this device.") },
+            text = {
+                Text(
+                    "You can bring them back from Settings, under Recently deleted. Any files " +
+                        "on them are deleted for good.",
+                )
+            },
             confirmButton = {
                 TextButton(onClick = onDelete) {
                     Text("Yes, delete $count", color = status.risk)

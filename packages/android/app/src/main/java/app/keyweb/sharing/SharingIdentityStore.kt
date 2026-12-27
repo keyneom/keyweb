@@ -1,5 +1,9 @@
 package app.keyweb.sharing
 
+import app.keyweb.data.MetaRow
+import app.keyweb.data.VaultDao
+import app.keyweb.vault.Base64Url
+import app.keyweb.vault.VaultCipher
 import app.keyweb.vault.hkdfSha256
 import com.keyneom.synckit.core.Authorization
 import com.keyneom.synckit.crypto.V1KeyMetadata
@@ -11,6 +15,8 @@ import com.keyneom.synckit.sharing.SharingIdentity
 import java.security.SecureRandom
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
 /**
  * Who you are to somebody you share a keyring with.
@@ -31,19 +37,11 @@ import kotlinx.coroutines.sync.withLock
 const val KEYWEB_SHARING_APP_ID = "keyweb"
 
 /**
- * The wrapping key comes from the recovery secret, not from a passkey.
+ * How the recovery secret opens an identity.
  *
- * The browser's obvious answer — derive it from the vault passkey — cannot
- * work here. Keyweb on Android is locked by the Android Keystore and a
- * fingerprint; it opens the Drive backup through the *recovery* envelope
- * because this app does not use a passkey on Android, which was believed to
- * be impossible and is not: sync-kit-android ships `AndroidPasskeyKeyProvider`.
- * So the one secret
- * both platforms genuinely hold is the printed recovery code: 160 random bits,
- * minted once, stored sealed on every device.
- *
- * Deriving from it adds no exposure, because anyone holding it can already
- * restore the entire vault.
+ * The ordinary lock is the passkey's, in `SharingPasskey.kt`. This is the
+ * other one: the lock the printed code opens, and what every record was
+ * wrapped with before the phone could use a passkey. Those still have to open.
  *
  * This label is what separates this key from the vault content key the same
  * secret also derives. It must match the web's `hkdfInfo` exactly.
@@ -133,6 +131,50 @@ class KeywebSharingIdentityStore(
 }
 
 /**
+ * The key around your sharing identity, kept on this phone after the first time.
+ *
+ * Every unlock asked for the passkey a second time, seconds after a
+ * fingerprint, because the key it gives was thrown away at each lock. It is
+ * kept here instead, sealed by the key the fingerprint opens.
+ *
+ * Nothing new is trusted to the phone by this. It already keeps the recovery
+ * secret under the same lock, and that opens the same identity.
+ *
+ * Kept with the record it belongs to. Recovering on another device replaces
+ * the record, and a key for the old one must not be offered for the new: the
+ * passkey is asked for once more, as it should be.
+ */
+class RememberedSharingKey(
+    private val dao: VaultDao,
+    private val cipher: VaultCipher,
+) {
+    @Serializable
+    private data class Kept(val credentialId: String, val kdfSalt: String, val prfInput: String, val key: String)
+
+    suspend fun keyFor(record: ProtectedSharingIdentityV1): ByteArray? = runCatching {
+        val kept = Json.decodeFromString(
+            Kept.serializer(),
+            cipher.open(dao.meta(SHARING_KEY_META) ?: return null),
+        )
+        val same = kept.credentialId == record.credentialId &&
+            kept.kdfSalt == record.kdfSalt &&
+            kept.prfInput == record.prfInput
+        if (same) base64UrlToBytes(kept.key) else null
+    }.getOrNull()
+
+    suspend fun remember(record: ProtectedSharingIdentityV1, key: ByteArray) {
+        val kept = Kept(record.credentialId, record.kdfSalt, record.prfInput, Base64Url.encode(key))
+        dao.putMeta(
+            MetaRow(SHARING_KEY_META, cipher.seal(Json.encodeToString(Kept.serializer(), kept))),
+        )
+    }
+
+    private companion object {
+        const val SHARING_KEY_META = "sharing-wrapping-key"
+    }
+}
+
+/**
  * Loads the sharing identity, or makes the one and only one.
  *
  * Kept warm once unlocked, because every operation touching a shared keyring
@@ -150,12 +192,14 @@ class KeywebSharingIdentity(
      * with the printed recovery code, which only the device that minted it
      * ever had.
      */
-    private val passkey: SharingPasskey,
+    private val passkey: SharingKeySource,
     /**
      * The vault's recovery secret, for a record wrapped before the passkey was
      * used. Migrating it needs this; nothing else does.
      */
     private val secret: suspend () -> ByteArray,
+    /** The key from last time, so the passkey is not asked for at every unlock. */
+    private val remembered: RememberedSharingKey? = null,
     private val appId: String = KEYWEB_SHARING_APP_ID,
     private val random: SecureRandom = SecureRandom(),
 ) {
@@ -213,30 +257,60 @@ class KeywebSharingIdentity(
              * device that has the printed code can do this, which is the
              * device that minted it — after which every other device of theirs
              * opens the record with its passkey and needs no code at all.
+             *
+             * Not done from here. This runs in the background at unlock, and
+             * a passkey sheet nobody asked for teaches people to dismiss them.
+             * [addPasskey] does it from the notice that says what is missing.
              */
             if (record.credentialId == LEGACY_CREDENTIAL_ID) {
-                val identity = ProtectedSharingIdentityCrypto.unlock(
+                return ProtectedSharingIdentityCrypto.unlock(
                     record,
                     wrapping(secret(), base64UrlToBytes(record.kdfSalt)),
                 )
-                // Best effort, and usable either way: a phone that cannot raise
-                // the passkey sheet right now still shares through the old
-                // wrapping, and migrates the next time it can. Failing the load
-                // over the migration would take sharing away to tidy up.
-                return runCatching {
-                    val rewrapped = passkey.wrap(appId, identity)
-                    store.save(rewrapped.record)
-                    rewrapped.identity
-                }.getOrDefault(identity)
             }
 
-            return ProtectedSharingIdentityCrypto.unlock(record, passkey.keyFor(record))
+            // The key kept from last time, if it is this record's and still
+            // opens it. Anything else is what the passkey is for.
+            remembered?.keyFor(record)?.let { key ->
+                runCatching { ProtectedSharingIdentityCrypto.unlock(record, key) }
+                    .getOrNull()
+                    ?.let { return it }
+            }
+            val key = passkey.keyFor(record)
+            val identity = ProtectedSharingIdentityCrypto.unlock(record, key)
+            remember(record, key)
+            return identity
         }
         if (!create) throw SharingIdentityMissing()
+        return keep(passkey.create(appId))
+    }
 
-        val created = passkey.create(appId)
-        store.save(created.record)
-        return created.identity
+    /** Store a record just made, and the key to it. The record first: it is the one that matters. */
+    private suspend fun keep(made: WrappedIdentity): SharingIdentity {
+        store.save(made.result.record)
+        remember(made.result.record, made.key)
+        return made.result.identity
+    }
+
+    /** Failing to remember costs a prompt next time, never the thing being done. */
+    private suspend fun remember(record: ProtectedSharingIdentityV1, key: ByteArray) {
+        runCatching { remembered?.remember(record, key) }
+    }
+
+    /**
+     * Whether another device of yours can become you with a passkey.
+     *
+     * False only for a record wrapped with the printed code alone, which a
+     * browser cannot open without being handed the piece of paper.
+     */
+    suspend fun opensWithPasskey(): Boolean =
+        store.load(appId)?.let { it.credentialId != LEGACY_CREDENTIAL_ID } ?: false
+
+    /** Put a passkey on an identity only the printed code opens. Asks for one. */
+    suspend fun addPasskey() {
+        val identity = getOrCreate()
+        if (opensWithPasskey()) return
+        gate.withLock { cached = keep(passkey.wrap(appId, identity)) }
     }
 
     /**
@@ -287,10 +361,7 @@ class KeywebSharingIdentity(
     suspend fun recoverWith(code: ByteArray): SharingIdentity = gate.withLock {
         val stored = store.load(RECOVERY_APP_ID) ?: throw SharingIdentityMissing()
         val identity = unlockRecoveryLock(stored, code)
-        runCatching {
-            val rewrapped = passkey.wrap(appId, identity)
-            store.save(rewrapped.record)
-        }
+        runCatching { keep(passkey.wrap(appId, identity)) }
         cached = identity
         identity
     }
@@ -312,15 +383,14 @@ class KeywebSharingIdentity(
     suspend fun recoverWithRecoveryKey(rotate: suspend (SharingIdentity) -> Unit): SharingIdentity =
         gate.withLock {
             val created = passkey.create(appId)
-            cached = created.identity
+            cached = created.result.identity
             try {
-                rotate(created.identity)
+                rotate(created.result.identity)
             } catch (cause: Exception) {
                 cached = null
                 throw cause
             }
-            store.save(created.record)
-            created.identity
+            keep(created)
         }
 
     /**
@@ -334,12 +404,12 @@ class KeywebSharingIdentity(
 
     companion object {
         /**
-         * Six characters people can read to each other.
+         * A short code people can read to each other.
          *
          * Not decoration. The link-carried exchange is only as trustworthy as
          * the channel it travelled over, and the one defence against a swapped
          * invitation is the two of them comparing this out loud. A port of the
-         * web's `sharingKeyFingerprint`, so both show the same six characters.
+         * web's `sharingKeyFingerprint`, so both show the same one.
          */
         fun fingerprint(keyId: String): String =
             base64UrlToBytes(keyId)

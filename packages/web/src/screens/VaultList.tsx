@@ -46,6 +46,7 @@ export function VaultList({
   onMoveMany,
   onSync,
   blockedJoins = [],
+  notArrived,
   onAdoptBlocked,
 }: {
   state: VaultState;
@@ -63,6 +64,8 @@ export function VaultList({
   onMoveMany: (itemIds: string[], keyringId: string) => Promise<void>;
   onSync: () => void;
   blockedJoins?: { datasetId: string; remoteName: string; localName: string }[];
+  /** Keyrings on the list whose passwords have never reached this browser. */
+  notArrived?: ReadonlySet<string>;
   onAdoptBlocked?: (datasetId: string) => Promise<void>;
 }) {
   const [query, setQuery] = useState("");
@@ -232,6 +235,23 @@ export function VaultList({
           </button>
         </p>
       ))}
+
+      {/* An empty keyring and one that never arrived look the same, and only
+          one of them is something to do anything about. */}
+      {Object.values(state.keyrings)
+        .filter((waiting) => notArrived?.has(waiting.id) && !waiting.deleted.value)
+        .map((waiting) => (
+          <p className="status" data-tone="attn" key={waiting.id}>
+            <span>
+              <b>{waiting.name.value} hasn't reached this browser.</b>
+              <em>
+                Its passwords are in a file Keyweb can't open from this Google account. If somebody
+                shared it with you, ask them for a new link. If it's yours, open Keyweb on a device
+                that still shows its passwords.
+              </em>
+            </span>
+          </p>
+        ))}
 
       <label className="search">
         <SearchIcon />
@@ -603,7 +623,10 @@ function SelectionActions({
             <b>
               Delete {count} password{count === 1 ? "" : "s"}?
             </b>
-            <em>This cannot be undone on this device.</em>
+            <em>
+              You can bring them back from Settings, under Recently deleted. Any files on them are
+              deleted for good.
+            </em>
           </span>
         </p>
         <button

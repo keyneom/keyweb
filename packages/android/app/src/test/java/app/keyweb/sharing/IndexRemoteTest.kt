@@ -136,7 +136,7 @@ class IndexRemoteTest {
         val drive = MemoryDrive()
         val legacy = LegacyFile(phoneVault())
 
-        val read = IndexRemote(controller(drive), legacy).read()
+        val read = IndexRemote(controller(drive)) { legacy }.read()
 
         assertEquals("saved-on-the-phone", read?.state?.items?.get("bank")?.field("password"))
         assertEquals(listOf(INDEX_DATASET_ID), drive.datasets.values.map { it.datasetId })
@@ -146,25 +146,30 @@ class IndexRemoteTest {
     @Test
     fun `a second device reads the index and never touches its own old file`() = runTest {
         val drive = MemoryDrive()
-        IndexRemote(controller(drive), LegacyFile(phoneVault())).read()
+        IndexRemote(controller(drive)) { LegacyFile(phoneVault()) }.read()
 
         // The same person on another device: a fresh registry, a stale old file.
         val stale = LegacyFile(emptyVault())
+        var opened = 0
         val second = IndexRemote(
             keywebSharingController({ me }, drive, MemorySharedBackupRegistry()),
-            stale,
-        ).read()
+        ) {
+            opened += 1
+            stale
+        }.read()
 
         assertEquals("saved-on-the-phone", second?.state?.items?.get("bank")?.field("password"))
         assertEquals(1, drive.datasets.size)
         assertEquals(0, stale.writes)
+        // Not even opened, because opening it can ask for a passkey.
+        assertEquals(0, opened)
     }
 
     @Test
     fun `writes go to the index, not the old file`() = runTest {
         val drive = MemoryDrive()
         val legacy = LegacyFile(phoneVault())
-        val remote = IndexRemote(controller(drive), legacy)
+        val remote = IndexRemote(controller(drive)) { legacy }
         val first = remote.read()!!
 
         val edited = applyOps(
@@ -181,7 +186,7 @@ class IndexRemoteTest {
         )
         remote.write(edited, first.version, false)
 
-        val reread = IndexRemote(controller(drive), null).read()
+        val reread = IndexRemote(controller(drive)) { null }.read()
         assertEquals("Added later", reread?.state?.items?.get("new")?.field("title"))
         assertEquals(0, legacy.writes)
     }

@@ -378,3 +378,18 @@ describe("re-encrypting under a new key", () => {
     expect((await reopened.readState()).keyrings["late"]!.name.value).toBe("Late");
   });
 });
+
+it("keeps both of two saves made together, in one tab or two", async () => {
+  const cipher = await testCipher();
+  const make = (storage: IndexedDbVaultStorage, node: string) =>
+    new VaultSync({ storage, remote: new FakeRemote(), clock: createClock({ node }), newId: seqIds(node) });
+  const here = make(await openStorage(cipher), "A");
+  const there = make(await openStorage(cipher), "B");
+  await here.putKeyring({ keyringId: "ring", name: "Household" });
+  const put = (sync: VaultSync, itemId: string) =>
+    sync.putItem({ itemId, keyringId: "ring", fields: { title: itemId } });
+  await Promise.all([put(here, "one"), put(there, "two"), put(here, "three"), put(there, "four")]);
+  const reopened = await openStorage(cipher);
+  expect(Object.keys((await reopened.readState()).items).sort()).toEqual(["four", "one", "three", "two"]);
+  expect(await reopened.pending()).toHaveLength(5);
+});

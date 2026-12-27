@@ -223,7 +223,26 @@ export type ItemRecord = {
   deleted: Reg<boolean>;
   /** Superseded field values, newest first, capped at HISTORY_LIMIT. */
   history: HistoryEntry[];
+  /**
+   * How far back each field's earlier values have been forgotten.
+   *
+   * Set when a keyring is about to be readable by somebody new: anything a
+   * field held before the write named here is dropped, by every device that
+   * merges this record. Leaving the entries out would not be enough, because
+   * a merge never removes anything and the next device to sync would hand
+   * them straight back.
+   */
+  forgotten?: Record<ItemField, Hlc>;
 };
+
+/** An item with nothing in its history that it has been told to forget. */
+export function withoutForgotten(item: ItemRecord): ItemRecord {
+  const { forgotten } = item;
+  if (!forgotten) return item;
+  const history = historyOf(item);
+  const kept = history.filter((entry) => !(entry.ts < (forgotten[entry.field] ?? "")));
+  return kept.length === history.length ? item : { ...item, history: kept };
+}
 
 export type KeyringRecord = {
   id: string;
@@ -477,6 +496,61 @@ export function itemsOf(state: VaultState): Record<string, ItemRecord> {
 
 export function keyringsOf(state: VaultState): Record<string, KeyringRecord> {
   return state.keyrings ?? {};
+}
+
+/** What a purge leaves: deleted, with nothing left in any field to read. */
+export function isEmptied(item: ItemRecord): boolean {
+  return item.deleted.value && Object.values(fieldsOf(item)).every((field) => field.value === "");
+}
+
+/**
+ * Deleted passwords that can still be brought back, latest first.
+ *
+ * Deleting one keeps what it held, so that a mistake can be undone. Until
+ * there was somewhere to see them, that meant they could neither be recovered
+ * nor got rid of. One that was purged has nothing left and isn't here.
+ */
+export function deletedItems(state: VaultState): ItemRecord[] {
+  return Object.values(itemsOf(state))
+    .filter((item) => item.deleted.value && !isBlobItem(item) && !isEmptied(item))
+    .sort((a, b) => (a.deleted.ts < b.deleted.ts ? 1 : -1));
+}
+
+/**
+ * Something this state was told to forget and still has.
+ *
+ * Earlier versions could publish a purged password back into the history of
+ * the record it was purged from. History is not part of the fingerprint, so a
+ * state like that looks identical to a clean one and would never be replaced.
+ */
+export function remembersPurged(state: VaultState): boolean {
+  return Object.values(itemsOf(state)).some(
+    (item) => isEmptied(item) && historyOf(item).some((entry) => entry.value !== ""),
+  );
+}
+
+/** Does a file hold a password that is not on its list as it is now? */
+export function holdsEarlier(state: VaultState): boolean {
+  return Object.values(itemsOf(state)).some(
+    (item) =>
+      !isEmptied(item) &&
+      (item.deleted.value || historyOf(item).some((entry) => entry.value !== "")),
+  );
+}
+
+/**
+ * Has a file still to hear what a device knows was forgotten?
+ *
+ * Not in the fingerprint either, for the same reason, so it has to be asked
+ * separately or the file would keep the old passwords for good.
+ */
+export function remembersForgotten(file: VaultState, known: VaultState): boolean {
+  return Object.values(itemsOf(known)).some((item) => {
+    const there = itemsOf(file)[item.id];
+    return Object.entries(item.forgotten ?? {}).some(
+      ([field, ts]) => (there?.forgotten?.[field] ?? "") < ts,
+    );
+  });
 }
 
 /**

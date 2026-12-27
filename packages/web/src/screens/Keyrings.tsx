@@ -202,9 +202,11 @@ export function Keyrings({
                       {count > 0 ? ` and its ${count} password${count === 1 ? "" : "s"}` : ""}?
                     </b>
                     <em>
-                      {count > 0
-                        ? "The passwords in it are deleted too. This cannot be undone on this device."
-                        : "This keyring is empty. This cannot be undone on this device."}
+                      {sharedKeyrings.has(ring.id)
+                        ? "It goes from your Keyweb, on all your devices. The people you share it with keep it, and you can't bring it back yourself."
+                        : count > 0
+                          ? "You can bring the passwords back from Settings, under Recently deleted. Any files on them are deleted for good."
+                          : "This keyring is empty."}
                     </em>
                   </span>
                 </p>

@@ -1,3 +1,4 @@
+import { SyncKitError } from "@keyneom/sync-kit/core";
 import { describe, expect, it } from "vitest";
 import {
   createClock,
@@ -24,6 +25,7 @@ import {
 } from "@keyneom/sync-kit/sharing/web-crypto";
 import { KeywebSharing, type ShareStore } from "../src/vault/sharing/operations";
 import { buildJoinLink, buildResponseLink, parseJoinLink, parseResponseLink } from "../src/vault/sharing/links";
+import { withFilesOfOthers } from "../src/vault/sharing/controller";
 import { SharingIdentity } from "../src/vault/sharing/identity";
 import type { ProtectedSharingIdentityStore, ProtectedSharingIdentityV1 } from "@keyneom/sync-kit/sharing/web-passkey";
 import { fakeAuthenticator } from "./helpers";
@@ -112,8 +114,12 @@ class FakeController {
   /** Datasets nobody may read yet — the owner has not accepted. */
   unreadable = new Set<string>();
   acceptFails = false;
+  seen = new Set<string>();
+  offline = false;
 
   async createDataset(datasetId: string, value: VaultState) {
+    if (this.offline) throw new SyncKitError("provider", "No connection.");
+    this.seen.add(datasetId);
     this.created.push(datasetId);
     this.datasets.set(datasetId, value);
     this.participants.set(datasetId, [
@@ -125,9 +131,24 @@ class FakeController {
   async adoptDataset(datasetId: string) {
     this.adopted.push(datasetId);
     if (this.unreadable.has(datasetId) || !this.datasets.has(datasetId)) {
-      throw Object.assign(new Error("not found"), { code: "not-found" });
+      throw new SyncKitError("not-found", "not found");
     }
+    this.seen.add(datasetId);
     return { datasetId, value: this.datasets.get(datasetId)! };
+  }
+
+  async listDatasets() {
+    return [...this.datasets.keys()].map((datasetId) => ({
+      datasetId,
+      fileId: `file-${datasetId}`,
+      name: datasetId,
+    }));
+  }
+
+  /** Known once this device has made or opened the file, as sync-kit has it. */
+  async getDatasetTrust(datasetId: string) {
+    if (!this.seen.has(datasetId)) throw new Error("no pinned owner key");
+    return { trustedOwnerKeyId: "owner-key" };
   }
 
   async inviteParticipantForLink(input: {
@@ -919,3 +940,107 @@ describe("a hostile share", () => {
   });
 });
 
+/**
+ * A new device, and what the last one never got round to saying.
+ */
+describe("a new device", () => {
+  async function theirs(datasetId: string, me: string, role: string) {
+    const parts = rig();
+    await parts.sync.putKeyring({ keyringId: "family", name: "Family" });
+    await parts.sync.putItem({ itemId: "tv", keyringId: "family", fields: { title: "Television" } });
+    return (controller: FakeController) => {
+      controller.participants.set(datasetId, [
+        { keyId: "them", role: "owner" },
+        { keyId: me, role },
+      ] as SharedBackupParticipantV1[]);
+      return parts.sync.state().then((state) => controller.datasets.set(datasetId, state));
+    };
+  }
+
+  it("finds a keyring shared with you that your list never mentioned", async () => {
+    const { sync, controller, sharing, identity } = rig();
+    await sync.ensureSomewhere();
+    const me = (await identity.getOrCreate()).publicKey.keyId;
+    await (await theirs("keyweb-family", me, "viewer"))(controller);
+
+    await sharing.findSharedWithMe();
+    expect(await sharing.adoptJoinedKeyrings()).toEqual(["Family"]);
+
+    const state = await sync.state();
+    expect(itemField(state.items["tv"]!, "title")).toBe("Television");
+    // And it knows it may only look.
+    expect([...(await sharing.readOnlyKeyrings(state))]).toEqual(["family"]);
+  });
+
+  it("leaves alone one you removed, and files of your own", async () => {
+    const { sync, controller, sharing, identity } = rig();
+    await sync.putKeyring({ keyringId: "family", name: "Family" });
+    await sync.leaveKeyring("family");
+    const me = (await identity.getOrCreate()).publicKey.keyId;
+    await (await theirs("keyweb-family", me, "writer"))(controller);
+    await (await theirs("keyweb-old", me, "owner"))(controller);
+
+    await sharing.findSharedWithMe();
+    expect(await sharing.adoptJoinedKeyrings()).toEqual([]);
+  });
+
+  it("learns what you may do with a keyring from its own file", async () => {
+    const { sync, controller, sharing, identity } = rig();
+    const me = (await identity.getOrCreate()).publicKey.keyId;
+    await sync.putKeyring({ keyringId: "family", name: "Family" });
+    await sync.bindKeyring("family", "keyweb-family");
+    await (await theirs("keyweb-family", me, "viewer"))(controller);
+
+    expect([...(await sharing.readOnlyKeyrings(await sync.state()))]).toEqual([]);
+    await sharing.refreshShared();
+    expect([...(await sharing.readOnlyKeyrings(await sync.state()))]).toEqual(["family"]);
+  });
+
+  it("makes the file it was cut off from making", async () => {
+    const { sync, controller, sharing } = await withHousehold();
+    controller.offline = true;
+    await expect(sharing.ensureOwnFiles()).rejects.toThrow();
+    const cutOff = Object.values((await sync.state()).keyrings).map(datasetOf).filter(Boolean);
+    expect(cutOff).not.toEqual([]);
+    expect(controller.created).toEqual([]);
+
+    controller.offline = false;
+    await sharing.ensureOwnFiles();
+    expect(controller.created).toEqual(expect.arrayContaining(cutOff as string[]));
+    expect(controller.created).toHaveLength(2);
+  });
+
+  it("never makes an empty file for a keyring it is still waiting for", async () => {
+    const { storage, sync, controller, sharing } = rig();
+    await sync.putKeyring({ keyringId: "family", name: "Family" });
+    await sync.commitAll([
+      { kind: "keyring.bind", ...sync.stamp(), keyringId: "family", datasetId: "keyweb-family" },
+    ]);
+    void storage;
+    await sharing.ensureOwnFiles();
+    await expect(
+      sharing.shareKeyring({ keyringId: "family", email: "rachel@example.com", role: "viewer" }),
+    ).rejects.toThrow("haven't reached this device");
+    expect(controller.created).toEqual([]);
+  });
+});
+
+/** Which files a device may take a keyring from. */
+describe("files in other people's folders", () => {
+  const file = (datasetId: string, fileId: string) => ({ datasetId, fileId, name: datasetId });
+
+  it("are found, but never in place of your own", () => {
+    const own = [file("keyweb-home", "mine")];
+    const found = withFilesOfOthers(own, [
+      ...own,
+      file("keyweb-home", "copy"),
+      file("keyweb-index", "theirs"),
+      file("keyweb-family", "family"),
+    ]);
+    expect(found.map((each) => each.fileId)).toEqual(["mine", "family"]);
+  });
+
+  it("are left alone when two claim to be the same keyring", () => {
+    expect(withFilesOfOthers([], [file("keyweb-a", "1"), file("keyweb-a", "2")])).toEqual([]);
+  });
+});

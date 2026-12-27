@@ -1,6 +1,8 @@
 package app.keyweb
 
 import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.content.IntentSender
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,6 +20,8 @@ import app.keyweb.data.VaultKeystore
 import app.keyweb.data.VaultUnlock
 import app.keyweb.data.GrantBrowser
 import app.keyweb.data.needsAuthentication
+import app.keyweb.data.resealHardwareRows
+import app.keyweb.data.unlockedCipher
 import app.keyweb.sharing.AcceptedShare
 import app.keyweb.sharing.restorePlan
 import app.keyweb.sharing.sealBackupFile
@@ -26,6 +30,7 @@ import app.keyweb.sharing.KeywebSharing
 import app.keyweb.sharing.KeywebSharingIdentity
 import app.keyweb.sharing.IndexRemote
 import app.keyweb.sharing.KeywebSharingIdentityStore
+import app.keyweb.sharing.RememberedSharingKey
 import app.keyweb.sharing.SharingPasskey
 import app.keyweb.sharing.Member
 import app.keyweb.sharing.PendingInvite
@@ -41,6 +46,7 @@ import com.keyneom.synckit.sharing.SharingRole
 import com.keyneom.synckit.sharing.encodeSharingDatasetFilesV1
 import com.keyneom.synckit.sharing.SharedBackupController
 import com.keyneom.synckit.core.Authorization
+import app.keyweb.vault.AttachedFile
 import app.keyweb.vault.VAULT_DOCUMENT
 import app.keyweb.vault.Clock
 import app.keyweb.vault.InvalidRecoveryCode
@@ -63,6 +69,8 @@ import app.keyweb.vault.PasswordGenerator
 import app.keyweb.vault.PasswordRules
 import app.keyweb.vault.RecoveryCode
 import app.keyweb.vault.SavedRules
+import app.keyweb.vault.RemoteUnavailableException
+import app.keyweb.vault.SyncOutcome
 import app.keyweb.vault.SyncStatus
 import app.keyweb.vault.VaultEnvelopeCipher
 import app.keyweb.vault.VaultState
@@ -73,6 +81,7 @@ import app.keyweb.vault.VaultSync
 import app.keyweb.vault.supersededAliases
 import app.keyweb.vault.field
 import app.keyweb.vault.kdbx.KdbxOversized
+import app.keyweb.vault.kdbx.KdbxUnreadable
 import app.keyweb.vault.kdbx.MAX_ATTACHMENT_BYTES
 import app.keyweb.vault.kdbx.blobIdFor
 import app.keyweb.vault.kdbx.importOperations
@@ -90,9 +99,13 @@ import app.keyweb.vault.encodeHlc
 import app.keyweb.vault.kdbx.WrongMasterPassword
 import app.keyweb.vault.emptyVault
 import app.keyweb.vault.keyringLabel
+import app.keyweb.vault.liveItems
 import app.keyweb.vault.liveKeyrings
 import app.keyweb.vault.visibleItems
 import java.util.UUID
+import app.keyweb.vault.VaultCipher
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -120,6 +133,13 @@ enum class BackupStage {
      */
     NEEDS_CODE,
 
+    /**
+     * This Google account has never held a Keyweb backup, and nor has this
+     * phone got anything in it. Far likelier the wrong account than a first
+     * backup, so it says so before starting one.
+     */
+    NOTHING_THERE,
+
     /** A code was just minted. Shown exactly once, for writing down. */
     SHOW_CODE,
 
@@ -144,6 +164,8 @@ data class BackupUiState(
     val newCode: String? = null,
     val error: String? = null,
     val busy: Boolean = false,
+    /** In [BackupStage.NEEDS_CODE]: the account's passkey would do as well. */
+    val passkeyWouldDo: Boolean = false,
 )
 
 enum class ImportStage { CHOOSING, PASSWORD, PREVIEW, DONE }
@@ -172,6 +194,13 @@ data class ImportUiState(
     val oversized: List<KdbxOversized> = emptyList(),
     /** How many earlier versions came across, for the preview to report. */
     val versions: Int = 0,
+    /** How many attached files are coming, and how much they come to. */
+    val attached: Int = 0,
+    val attachedBytes: Long = 0,
+    /** Files it lists that have nothing in them. */
+    val unreadable: List<KdbxUnreadable> = emptyList(),
+    /** Files taken off a password that are still in its history in KeePass. */
+    val pastFiles: Int = 0,
     val importedCount: Int = 0,
     val busy: Boolean = false,
     val error: String? = null,
@@ -283,6 +312,8 @@ data class VaultUiState(
      * file — which would look exactly like saving, and never arrive.
      */
     val readOnlyKeyrings: Set<String> = emptySet(),
+    /** What can still be brought back. Null until somebody looks. */
+    val deleted: List<app.keyweb.vault.DeletedItem>? = null,
     /** Keyrings someone else can read. Not "has a file": every keyring has one. */
     val sharedKeyrings: Set<String> = emptySet(),
     /**
@@ -298,6 +329,8 @@ data class VaultUiState(
     val toast: String? = null,
     /** Shares waiting because their keyring id is already used on this phone. */
     val blockedJoins: List<app.keyweb.sharing.BlockedJoin> = emptyList(),
+    /** Keyrings on the list whose passwords have never reached this phone. */
+    val notArrived: Set<String> = emptySet(),
 )
 
 /** Where a share flow has got to, from either end of it. */
@@ -387,11 +420,14 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
 
     private var sync: VaultSync? = null
     private var storage: RoomVaultStorage? = null
+
+    /** Opens what this phone keeps, while Keyweb is unlocked. Null is locked. */
+    private var cipher: VaultCipher? = null
     private var sharing: KeywebSharing? = null
     private var sharingController: SharedBackupController<VaultState>? = null
     private var sharingIdentity: KeywebSharingIdentity? = null
 
-    private val authorizer = GoogleAuthorizer(app)
+    private val authorizer = GoogleAuthorizer(app) { prefs.getString(GOOGLE_ACCOUNT_KEY, null) }
     private val remote = SwitchableRemote()
 
     /**
@@ -409,6 +445,25 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         prefs.getString("device-node", null) ?: UUID.randomUUID().toString().take(8).also {
             prefs.edit().putString("device-node", it).apply()
         }
+
+    /**
+     * Do something somebody asked for, and say so if it fails.
+     *
+     * Most of these had nothing to catch a failure, and on Android that does
+     * not mean the tap does nothing: it closes the app, along with whatever
+     * was typed into it.
+     */
+    private fun work(block: suspend CoroutineScope.() -> Unit) {
+        viewModelScope.launch(whenItFails, block = block)
+    }
+
+    private val whenItFails = CoroutineExceptionHandler { _, cause ->
+        if (needsAuthentication(cause)) {
+            relock("Keyweb needed you to unlock again.")
+        } else {
+            showToast(cause.message ?: "Keyweb couldn't do that. Your passwords haven't changed.")
+        }
+    }
 
     init {
         val firstRun = !VaultKeystore.exists()
@@ -495,7 +550,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
             error = null,
             promptOnEntry = false,
         )
-        viewModelScope.launch {
+        work {
             when (val result = VaultUnlock.prompt(activity, firstRun)) {
                 is UnlockResult.Cancelled ->
                     _state.value = _state.value.copy(
@@ -531,7 +586,12 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun openVault() {
         try {
-            val store = RoomVaultStorage(database.dao(), VaultKeystore.cipher())
+            val opened = unlockedCipher(database.dao())
+            cipher = opened
+            val store = RoomVaultStorage(database.dao(), opened)
+            // Now, while the fingerprint is seconds old, and not when some
+            // keyring is first looked at half an hour from here.
+            resealHardwareRows(database.dao(), store, opened)
             storage = store
             val clock = Clock(deviceNode(), resume = store.readClock())
 
@@ -557,6 +617,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                             "Set up backup first.",
                     )
                 },
+                remembered = RememberedSharingKey(database.dao(), opened),
             )
             sharingIdentity = identity
             val controller = createKeywebSharingController(
@@ -571,6 +632,10 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                 storage = store,
                 remote = remote,
                 clock = clock,
+                isShared = { keyringId ->
+                    sharedCheckedAt == 0L || keyringId in _state.value.sharedKeyrings
+                },
+                aloneOn = { datasetId -> sharing?.onlyMe(datasetId) ?: false },
                 remoteFor = { documentId ->
                     if (documentId == VAULT_DOCUMENT) {
                         remote
@@ -589,7 +654,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
             // Backup, if it was already set up, resumes without asking again --
             // off the unlock path, because it talks to the network and nobody
             // should wait on Google to see their own passwords.
-            viewModelScope.launch { restoreBackupIfConfigured() }
+            work { restoreBackupIfConfigured() }
 
             var current = engine.state()
             // First run: give people somewhere to put things rather than an
@@ -598,16 +663,16 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
             // been deleted started with nowhere to put anything, and every save
             // from then on aimed at a keyring that was not there.
             if (liveKeyrings(current).isEmpty()) {
-                current = engine.putKeyring(keyringId = "personal", name = "Just mine")
+                current = engine.ensureSomewhere()
             }
             idle.touch()
             publish(current, phase = VaultPhase.READY)
 
             // A file picked before the window closed, attached now that it is
             // open again — so the trip back through the picker is not repeated.
-            pendingAttachment?.let { (itemId, uri) ->
+            pendingAttachment?.let { (itemId, uris) ->
                 pendingAttachment = null
-                attachFile(itemId, uri)
+                attachFiles(itemId, uris)
             }
         } catch (error: Exception) {
             sync = null
@@ -651,11 +716,15 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    /** The app is closed, and what it held goes with it. */
+    override fun onCleared() = dropSecrets()
+
     /** Drop the decrypted vault. The Keystore window may still be open, but
      *  nothing readable stays in memory. */
     fun lock() {
         passkeyHost = null
         recoveryCheckedAt = 0L
+        sharedCheckedAt = 0L
         dropSecrets()
         _state.value = VaultUiState(phase = VaultPhase.LOCKED, firstRun = false)
     }
@@ -664,6 +733,9 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     private fun dropSecrets() {
         VaultPasskey.clear()
         sync = null
+        // Holds the attached files it has read.
+        storage = null
+        cipher = null
         sharingIdentity?.clear()
         sharingIdentity = null
         sharing = null
@@ -716,6 +788,8 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         itemId: String?,
         keyringId: String,
         fields: Map<ItemField, String>,
+        /** Files picked on the form, which go in with the same write. */
+        files: List<Uri> = emptyList(),
         /** Handed the id it was saved under, so the caller can go and show it. */
         onDone: (String) -> Unit = {},
     ) {
@@ -724,15 +798,22 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = _state.value.copy(toast = "Keyweb is locked. Unlock it and try again.")
             return
         }
-        viewModelScope.launch {
+        work {
+            // Read before anything is written, so a file that can't be stops
+            // the save with the form still open rather than leaving a password
+            // without it.
+            val picked = try {
+                withContext(Dispatchers.IO) { files.map(::readPicked) }
+            } catch (cause: CantKeepFile) {
+                _state.value = _state.value.copy(toast = cause.message)
+                return@work
+            }
             val before = engine.state()
             val wanted = before.keyrings[keyringId]
             val id = itemId ?: UUID.randomUUID().toString()
             var landedOn = keyringId
-            val next = if (wanted != null && !wanted.deleted.value) {
-                engine.putItem(itemId = id, keyringId = keyringId, fields = fields)
-            } else {
-                val ops = mutableListOf<VaultOp>()
+            val first = mutableListOf<VaultOp>()
+            if (wanted == null || wanted.deleted.value) {
                 // Never a keyring shared with this phone to look at: a save
                 // rescued into one of those is a save the owner never accepts.
                 val readOnly = _state.value.readOnlyKeyrings
@@ -740,16 +821,14 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                 landedOn = fallback?.id ?: UUID.randomUUID().toString()
                 if (fallback == null) {
                     val stamp = engine.stamp()
-                    ops += VaultOp.KeyringPut(stamp.opId, stamp.ts, landedOn, "Just mine")
+                    first += VaultOp.KeyringPut(stamp.opId, stamp.ts, landedOn, "Just mine")
                 }
-                val stamp = engine.stamp()
-                ops += VaultOp.ItemPut(stamp.opId, stamp.ts, id, landedOn, fields)
-                engine.commitAll(ops)
             }
+            val next = engine.saveItem(id, landedOn, fields, picked, first)
 
             if (next.items[id] == null) {
                 publish(next, toast = "Keyweb could not save that password. Nothing was changed.")
-                return@launch
+                return@work
             }
             publish(
                 next,
@@ -773,7 +852,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun restoreValue(itemId: String, field: ItemField, value: String) {
         val engine = sync ?: return
         val item = _state.value.vault.items[itemId] ?: return
-        viewModelScope.launch {
+        work {
             val next = engine.putItem(
                 itemId = itemId,
                 keyringId = item.keyring.value,
@@ -785,7 +864,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteItem(itemId: String, onDone: () -> Unit = {}) {
         val engine = sync ?: return
-        viewModelScope.launch {
+        work {
             val next = engine.deleteItem(itemId)
             publish(next, toast = "Deleted.")
             onDone()
@@ -794,7 +873,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
 
     fun moveItem(itemId: String, keyringId: String) {
         val engine = sync ?: return
-        viewModelScope.launch { publish(engine.moveItem(itemId, keyringId)) }
+        work { publish(engine.moveItem(itemId, keyringId)) }
     }
 
     /**
@@ -808,7 +887,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteItems(itemIds: List<String>) {
         val engine = sync ?: return
         if (itemIds.isEmpty()) return
-        viewModelScope.launch {
+        work {
             val next = engine.deleteItems(itemIds)
             publish(
                 next,
@@ -821,7 +900,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun moveItems(itemIds: List<String>, keyringId: String) {
         val engine = sync ?: return
         if (itemIds.isEmpty()) return
-        viewModelScope.launch {
+        work {
             val next = engine.moveItems(itemIds, keyringId)
             val name = next.keyrings[keyringId]?.name?.value ?: "that keyring"
             publish(
@@ -846,15 +925,48 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun deleteKeyring(keyringId: String) {
         val engine = sync ?: return
-        viewModelScope.launch {
+        work {
             val name = engine.state().keyrings[keyringId]?.name?.value ?: "That keyring"
-            publish(engine.deleteKeyringWithItems(keyringId), toast = "$name was deleted.")
+            // One that other people have is left instead. Its file is theirs
+            // too, and deleting what is in it would delete it for them.
+            val next = if (keyringId in _state.value.sharedKeyrings) {
+                engine.leaveKeyring(keyringId)
+            } else {
+                engine.deleteKeyringWithItems(keyringId)
+            }
+            publish(next, toast = "$name was deleted.")
+        }
+    }
+
+    fun loadDeleted() {
+        val engine = sync ?: return
+        work { _state.value = _state.value.copy(deleted = engine.deleted()) }
+    }
+
+    fun bringBack(itemId: String, keyringId: String) {
+        val engine = sync ?: return
+        work {
+            val next = engine.bringBack(itemId, keyringId)
+            val title = next.items[itemId]?.field(Fields.TITLE).orEmpty().ifEmpty { "It" }
+            publish(next, toast = "$title is back, in ${keyringLabel(next, keyringId)}.")
+        }
+    }
+
+    /** Empties them, here and in the backup. Nothing brings them back after this. */
+    fun forgetDeleted(itemIds: List<String>) {
+        val engine = sync ?: return
+        work {
+            val next = engine.forgetItems(itemIds)
+            publish(
+                next,
+                toast = if (itemIds.size == 1) "Deleted for good." else "${itemIds.size} deleted for good.",
+            )
         }
     }
 
     fun addKeyring(name: String) {
         val engine = sync ?: return
-        viewModelScope.launch {
+        work {
             val next = engine.putKeyring(keyringId = UUID.randomUUID().toString(), name = name)
             publish(next, toast = "The $name keyring is ready.")
         }
@@ -876,15 +988,60 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      * stays where it was. With it, every write goes to the index and the old
      * file is never written again.
      */
-    private fun indexOver(legacy: DriveVaultRemote): RemoteVaultStore =
-        sharingController?.let { IndexRemote(it, legacy) } ?: legacy
+    private fun indexOver(client: DriveClient, secret: ByteArray?): RemoteVaultStore? =
+        sharingController?.let { controller ->
+            IndexRemote(controller) {
+                try {
+                    // Without the code this phone joined through the index, so
+                    // a missing index is a problem and not a reason to make
+                    // one that leaves the old file's passwords out.
+                    oldBackup(
+                        client,
+                        secret ?: throw RemoteUnavailableException(
+                            "Keyweb couldn't find your backup in this Google account.",
+                        ),
+                    )
+                } catch (cause: Exception) {
+                    // Whatever went wrong, show which files are there. It is
+                    // the question somebody has at exactly this moment.
+                    listBackupFiles()
+                    throw cause
+                }
+            }
+        }
 
-    /** The recovery secret, sealed by the Keystore, alongside the vault. */
+    /**
+     * The backup as it was kept before there was an index.
+     *
+     * Only for an account no device has moved yet, and only ever read. This is
+     * the one place opening the app can still ask for a passkey besides your
+     * sharing one, and it happens once.
+     */
+    private suspend fun oldBackup(client: DriveClient, secret: ByteArray): RemoteVaultStore {
+        val probe = DriveVaultRemote(client, VaultEnvelopeCipher.forRecoveryCode(secret))
+        return DriveVaultRemote(
+            client,
+            // The salt already in Drive, or the derived key will differ from
+            // the one that sealed the backup and open nothing.
+            VaultEnvelopeCipher.forRecoveryCode(secret, probe.fetchRecoverySealed()),
+            passkeyCipher = passkeyCipherFor(probe),
+            sharingSeed = secret,
+        )
+    }
+
+    /** Say whether a browser of yours could open this backup by itself. */
+    private suspend fun refreshPhoneOnly() {
+        val passkey = runCatching { sharingIdentity?.opensWithPasskey() }.getOrNull() ?: return
+        _state.value = _state.value.copy(backupPhoneOnly = !passkey)
+    }
+
+    /** The recovery secret, sealed by the vault's key, alongside the vault. */
     private suspend fun storedSecret(): ByteArray? {
+        val opens = cipher ?: return null
         val sealed = database.dao().meta(RECOVERY_SECRET_KEY) ?: return null
         return try {
             android.util.Base64.decode(
-                VaultKeystore.cipher().open(sealed),
+                opens.open(sealed),
                 android.util.Base64.NO_WRAP,
             )
         } catch (cause: Exception) {
@@ -893,10 +1050,11 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun rememberSecret(secret: ByteArray) {
+        val seals = cipher ?: error("Open Keyweb and unlock it first.")
         database.dao().putMeta(
             app.keyweb.data.MetaRow(
                 RECOVERY_SECRET_KEY,
-                VaultKeystore.cipher()
+                seals
                     .seal(android.util.Base64.encodeToString(secret, android.util.Base64.NO_WRAP)),
             ),
         )
@@ -918,7 +1076,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      * identical.
      */
     fun listBackupFiles() {
-        viewModelScope.launch {
+        work {
             val found = runCatching {
                 driveClient().listFiles().filter { it.keywebMarker == "vault-v1" }
             }.getOrNull().orEmpty()
@@ -954,7 +1112,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
             showToast("That is the backup Keyweb is using. Choose the other one first.")
             return
         }
-        viewModelScope.launch {
+        work {
             try {
                 driveClient().deleteFile(fileId)
                 showToast("That backup file was deleted. It is in your Drive bin for 30 days.")
@@ -969,7 +1127,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun chooseBackupFile(fileId: String) {
         prefs.edit().putString(CHOSEN_BACKUP_KEY, fileId).apply()
         _state.value = _state.value.copy(backupFiles = emptyList())
-        viewModelScope.launch {
+        work {
             restoreBackupIfConfigured()
         }
     }
@@ -983,11 +1141,8 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      * simply carries the passkey copy forward instead of refreshing it, which
      * is what any device that cannot rewrite an envelope should do.
      *
-     * When there is no passkey envelope in the file yet, one is *not* created
-     * here. Making a passkey is a sheet with a fingerprint on it, and raising
-     * that unprompted during a background restore is the kind of thing that
-     * teaches people to dismiss security prompts. It is offered deliberately
-     * instead, from the backup screen.
+     * When there is no passkey envelope in the file, one is *not* created:
+     * nothing writes this file any more.
      */
     private suspend fun passkeyCipherFor(probe: DriveVaultRemote): VaultEnvelopeCipher? {
         val activity = passkeyHost?.get() ?: return null
@@ -1000,74 +1155,30 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Give this phone a passkey for the backup, so it writes both copies.
+     * Put a passkey on this person's sharing key, so a browser can open it.
      *
-     * The thing that ends the divergence. Until a device can seal both
-     * envelopes, whichever one it cannot write goes stale the moment it edits
-     * anything — and the other device reads that stale copy believing it is
-     * current.
+     * Every file in the backup is wrapped to that key. Until it has a passkey
+     * only the printed code opens it, which is a device that has been handed
+     * the piece of paper and no other.
      */
     fun addPasskeyToBackup() {
-        val activity = passkeyHost?.get()
-        if (activity == null) {
+        val identity = sharingIdentity
+        if (identity == null || passkeyHost?.get() == null) {
             showToast("Open Keyweb and unlock it first.")
             return
         }
-        viewModelScope.launch {
+        work {
             try {
-                val secret = storedSecret()
-                if (secret == null) {
-                    showToast("Set up backup first.")
-                    return@launch
-                }
-                val client = driveClient()
-                val probe = DriveVaultRemote(client, VaultEnvelopeCipher.forRecoveryCode(secret))
-                val existing = probe.fetchRecoverySealed()
-                // An envelope already there is joined, not replaced: replacing
-                // it would lock out whichever browser wrote it.
-                val onFile = runCatching { probe.fetchPasskeySealed() }.getOrNull()
-                val passkey = if (onFile != null) {
-                    VaultPasskey.unlock(activity, onFile)
-                } else {
-                    VaultPasskey.create(activity)
-                }
-
-                /*
-                 * Prove the key before saying it worked.
-                 *
-                 * The ceremony completing means Credential Manager handed back
-                 * *a* passkey secret, not that it is the one that sealed this
-                 * file. Ask for a credential by id and it can still answer
-                 * with another, and the two derive different keys — so this
-                 * reported "Done. This phone and your browser share one backup
-                 * now", left the same button on screen, and changed nothing
-                 * anybody could see. A claim nobody checked, which is the
-                 * failure this app keeps having in different clothes.
-                 *
-                 * Opening the copy on the file is the check. It costs one
-                 * decrypt of bytes already in hand.
-                 */
-                val opens = onFile == null ||
-                    runCatching { passkey.open(onFile) }.isSuccess
-
-                remote.attach(indexOver(
-                    DriveVaultRemote(
-                        client,
-                        VaultEnvelopeCipher.forRecoveryCode(secret, existing),
-                        passkeyCipher = if (opens) passkey else null,
-                        sharingSeed = secret,
-                    ),
-                ))
-                _state.value = _state.value.copy(backupPhoneOnly = !opens)
-                syncNow()
+                identity.addPasskey()
+                // Asked of the record rather than assumed from the sheet
+                // having closed: that is not the same thing, and saying "done"
+                // on the strength of it has been wrong here before.
+                refreshPhoneOnly()
                 showToast(
-                    when {
-                        !opens ->
-                            "That passkey isn't the one your backup was sealed with, so it " +
-                                "won't open the browser's copy. Your passwords are safe and " +
-                                "nothing changed."
-                        onFile != null -> "Done. This phone and your browser share one backup now."
-                        else -> "Done. You can open this backup in a browser now."
+                    if (_state.value.backupPhoneOnly) {
+                        "That didn't take. Your backup is unchanged."
+                    } else {
+                        "Done. You can open this backup in a browser now."
                     },
                 )
             } catch (cause: Exception) {
@@ -1078,35 +1189,27 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Turn the remote back on at unlock, silently, if it was set up before. */
     private suspend fun restoreBackupIfConfigured() {
-        val secret = storedSecret() ?: return
+        val secret = storedSecret()
+        if (secret == null && !prefs.getBoolean(JOINED_WITH_PASSKEY_KEY, false)) return
         try {
-            val client = driveClient()
-            // Reuse the salt already in Drive, or the derived key will differ
-            // from the one that sealed the backup and open nothing.
-            val probe = DriveVaultRemote(client, VaultEnvelopeCipher.forRecoveryCode(secret))
-            val existing = probe.fetchRecoverySealed()
-            val passkey = passkeyCipherFor(probe)
-            remote.attach(indexOver(
-                DriveVaultRemote(
-                    client,
-                    VaultEnvelopeCipher.forRecoveryCode(secret, existing),
-                    passkeyCipher = passkey,
-                    // Published so this person's other devices arrive at the
-                    // same sharing identity without being handed the code.
-                    sharingSeed = secret,
-                ),
-            ))
-            // Said, not silently endured: without it this backup opens only on
-            // this phone, and the person cannot know that from anywhere else.
-            _state.value = _state.value.copy(backupPhoneOnly = passkey == null)
+            // Consent withdrawn since last time is something only a person can
+            // put right, so it is found out here rather than by a sync failing.
+            // Being offline is not: backup is on, and catches up when it can.
+            try {
+                authorizer.accessToken()
+            } catch (cause: GoogleAuthorizer.ConsentRequired) {
+                throw cause
+            } catch (_: Exception) {
+            }
+            remote.attach(indexOver(driveClient(), secret) ?: return)
             _state.value = _state.value.copy(
                 backupConfigured = true,
                 backup = BackupUiState(stage = BackupStage.ON),
             )
             syncNow()
         } catch (cause: Exception) {
-            // Offline, or consent since revoked. Backup stays off for this
-            // session; the vault is fully usable and the status line says so.
+            // Consent since revoked. Backup stays off for this session; the
+            // vault is fully usable and the status line says so.
             _state.value = _state.value.copy(
                 backup = BackupUiState(stage = BackupStage.OFF, error = describeBackup(cause)),
             )
@@ -1123,39 +1226,76 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      * guessed: if Drive already holds a Keyweb backup, some other device minted
      * the recovery code, and minting a second one here would silently retire
      * the sheet already written down.
+     *
+     * A phone joining a backup that already exists needs to be shown it is
+     * you, and the account's passkey does that. It used to ask for the printed
+     * code regardless, and told anybody without it that the phone could not
+     * join: a new phone, holding the right passkey, turned away from its own
+     * passwords and from every keyring shared with it.
+     *
+     * [startNew] is somebody saying yes, this account really is new.
      */
-    fun setUpBackup() {
+    fun setUpBackup(startNew: Boolean = false) {
         _state.value = _state.value.copy(
             backup = _state.value.backup.copy(stage = BackupStage.CONNECTING, busy = true, error = null),
         )
-        viewModelScope.launch {
+        work {
             try {
                 val client = driveClient()
-                val probe = DriveVaultRemote(client, VaultEnvelopeCipher.forRecoveryCode(ByteArray(20)))
-                val existing = probe.fetchRecoverySealed()
-                if (existing != null) {
-                    _state.value = _state.value.copy(
-                        backup = BackupUiState(stage = BackupStage.NEEDS_CODE),
-                    )
-                    return@launch
+                val controller = sharingController ?: error("Open Keyweb and unlock it first.")
+                val identity = sharingIdentity ?: error("Open Keyweb and unlock it first.")
+                val files = controller.listDatasets()
+                val hasIndex = files.any { it.datasetId == app.keyweb.sharing.INDEX_DATASET_ID }
+                if (hasIndex) {
+                    val problem = opensWithPasskey(controller, identity)
+                    if (problem != null) {
+                        _state.value = _state.value.copy(
+                            backup = BackupUiState(
+                                stage = BackupStage.NEEDS_CODE,
+                                passkeyWouldDo = true,
+                                error = problem,
+                            ),
+                        )
+                        return@work
+                    }
                 }
                 /*
+                 * Is there a code? Asked, never assumed from a failure: making
+                 * a second one retires the sheet somebody already wrote down.
+                 *
                  * No old file is not the same as no code. A lock another
                  * device wrote, or a recovery key a browser put on the index,
-                 * means a code already exists — and minting a second here
-                 * would retire the sheet somebody already wrote down.
+                 * means one already exists.
                  */
-                val codeExists =
-                    runCatching { sharingIdentity?.recoveryLock() != null }.getOrDefault(false) ||
-                        runCatching { sharing?.hasRecoveryKey() == true }.getOrDefault(false)
+                val probe = DriveVaultRemote(client, VaultEnvelopeCipher.forRecoveryCode(ByteArray(20)))
+                val codeExists = probe.fetchRecoverySealed() != null ||
+                    identity.recoveryLock() != null ||
+                    (hasIndex && sharing?.hasRecoveryKey() == true)
+                if (hasIndex && codeExists) {
+                    prefs.edit().putBoolean(JOINED_WITH_PASSKEY_KEY, true).apply()
+                    remote.attach(indexOver(client, null) ?: error("Open Keyweb and unlock it first."))
+                    _state.value = _state.value.copy(
+                        backupConfigured = true,
+                        backup = BackupUiState(stage = BackupStage.ON),
+                        toast = "You're back in. Your passwords are on their way.",
+                    )
+                    syncNow()
+                    return@work
+                }
+                if (files.isEmpty() && !codeExists && !startNew && liveItems(_state.value.vault).isEmpty()) {
+                    _state.value = _state.value.copy(
+                        backup = BackupUiState(stage = BackupStage.NOTHING_THERE),
+                    )
+                    return@work
+                }
                 if (codeExists) {
                     _state.value = _state.value.copy(
                         backup = BackupUiState(stage = BackupStage.NEEDS_CODE),
                     )
-                    return@launch
+                    return@work
                 }
                 val secret = RecoveryCode.generate()
-                finishSetup(secret, existing = null)
+                finishSetup(secret)
                 _state.value = _state.value.copy(
                     backupConfigured = true,
                     backup = BackupUiState(
@@ -1165,13 +1305,42 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                 )
             } catch (cause: GoogleAuthorizer.ConsentRequired) {
                 // Not an error: Google simply has not been asked yet.
-                needsConsent(cause.intentSender) { setUpBackup() }
+                needsConsent(cause.intentSender) { setUpBackup(startNew) }
             } catch (cause: Exception) {
                 _state.value = _state.value.copy(
                     backup = BackupUiState(stage = BackupStage.OFF, error = describeBackup(cause)),
                 )
             }
         }
+    }
+
+    /**
+     * Open the account's backup with the passkey it already has.
+     *
+     * Null when it opened, and otherwise what to say. Opened rather than only
+     * unlocked: a passkey that works for a key this backup isn't locked to
+     * would otherwise look like success and show an empty vault.
+     */
+    private suspend fun opensWithPasskey(
+        controller: SharedBackupController<VaultState>,
+        identity: KeywebSharingIdentity,
+    ): String? = try {
+        identity.get()
+        if (IndexRemote(controller) { null }.read() == null) "Keyweb couldn't open that backup." else null
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (cause: GoogleAuthorizer.ConsentRequired) {
+        throw cause
+    } catch (cause: RemoteUnavailableException) {
+        cause.message
+    } catch (_: Exception) {
+        "This phone couldn't use the passkey for your backup."
+    }
+
+    /** Use a different Google account, and look again. */
+    fun useGoogleAccount(address: String) {
+        prefs.edit().putString(GOOGLE_ACCOUNT_KEY, address).apply()
+        setUpBackup()
     }
 
     /**
@@ -1235,7 +1404,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun useExistingCode(typed: String) {
         _state.value = _state.value.copy(backup = _state.value.backup.copy(busy = true, error = null))
-        viewModelScope.launch {
+        work {
             try {
                 val secret = RecoveryCode.parse(typed)
                 val client = driveClient()
@@ -1290,7 +1459,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                     throw InvalidRecoveryCode("That code doesn't open anything in this Google account.")
                 }
 
-                finishSetup(secret, existing.takeIf { opensOld })
+                finishSetup(secret)
                 _state.value = _state.value.copy(
                     backupConfigured = true,
                     backup = BackupUiState(stage = BackupStage.ON),
@@ -1308,56 +1477,21 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun finishSetup(secret: ByteArray, existing: app.keyweb.vault.SyncEnvelopeV1?) {
+    private suspend fun finishSetup(secret: ByteArray) {
         rememberSecret(secret)
-        val client = driveClient()
         /*
-         * The passkey is part of setting up a backup, not a later chore.
+         * The passkey is asked for by the first sync, and only once.
          *
          * Somebody turning on backup is already here, already deliberate, and
-         * already expecting to be asked something — so the sheet belongs in
-         * this moment rather than in a settings screen they would have to be
-         * told to visit. A backup that only opens on the device that made it
-         * is not the thing they think they are turning on.
-         *
-         * Best effort: if the sheet is declined or unavailable, backup still
-         * works through the recovery code, and the phone says what is missing
-         * rather than failing setup over it.
+         * already expecting to be asked something. The index is wrapped to
+         * their sharing key, and that key to a passkey, so publishing the
+         * index is what raises the sheet. A second passkey used to be made
+         * first, for the old backup file, which nothing writes any more.
          */
-        remote.attach(indexOver(
-            DriveVaultRemote(
-                client,
-                VaultEnvelopeCipher.forRecoveryCode(secret, existing),
-                passkeyCipher = establishPasskey(client),
-                sharingSeed = secret,
-            ),
-        ))
+        remote.attach(indexOver(driveClient(), secret) ?: error("Open Keyweb and unlock it first."))
         // Publish immediately, so "backup is on" is true the moment it is said
         // rather than at some later sync.
         syncNow()
-    }
-
-    /**
-     * The passkey for the backup: the one already on the file, or a new one.
-     *
-     * Joined rather than replaced when the file already has a passkey copy —
-     * replacing it would lock out whichever browser wrote it, which is the
-     * exact failure this whole arrangement exists to stop.
-     */
-    private suspend fun establishPasskey(client: DriveClient): VaultEnvelopeCipher? {
-        val activity = passkeyHost?.get() ?: return null
-        return try {
-            val probe = DriveVaultRemote(client, VaultEnvelopeCipher.forRecoveryCode(ByteArray(20)))
-            val onFile = runCatching { probe.fetchPasskeySealed() }.getOrNull()
-            if (onFile != null) {
-                VaultPasskey.unlock(activity, onFile)
-            } else {
-                VaultPasskey.create(activity)
-            }
-        } catch (cause: Exception) {
-            _state.value = _state.value.copy(backupPhoneOnly = true)
-            null
-        }
     }
 
     /** Dismiss the written-down code. It is never shown again. */
@@ -1383,23 +1517,52 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun syncNow() {
         val engine = sync ?: return
         if (!remote.configured) return
-        viewModelScope.launch {
-            engine.sync()
+        work {
+            val outcome = engine.sync()
+            val reached = outcome is SyncOutcome.Published || outcome is SyncOutcome.Unchanged
+            refreshPhoneOnly()
+            // Only once the list is up to date, or every keyring on it would
+            // look like one the list doesn't have.
+            if (reached) runCatching { sharing?.findSharedWithMe() }
             adoptSharedKeyrings()
             // Every keyring into a file of its own, after the sync so one
             // another device already moved is seen as moved. Quiet on
             // failure: idempotent, and it simply runs again next sync.
             runCatching { sharing?.ensureOwnFiles() }
+            runCatching { tendKeyrings(engine) }
             if (System.currentTimeMillis() - recoveryCheckedAt > RECOVERY_KEYS_EVERY_MS) {
                 runCatching { refreshRecoveryKeys(turnOn = null) }
             }
             refreshReadOnly()
+            if (reached) {
+                _state.value = _state.value.copy(notArrived = engine.notArrived().toSet())
+            }
             publish(engine.state())
         }
     }
 
     /** When the recovery keys were last looked after, so a sync doesn't do it every time. */
     private var recoveryCheckedAt = 0L
+
+    /** When each keyring's file was last asked who can read it. Zero until it has answered. */
+    private var sharedCheckedAt = 0L
+
+    /**
+     * Find out who can read each keyring, and put stray files back.
+     *
+     * After a sync, like the rest of the upkeep, because both need every
+     * keyring's file to be here.
+     */
+    private suspend fun tendKeyrings(engine: VaultSync) {
+        val sharing = sharing ?: return
+        val now = System.currentTimeMillis()
+        if (now - sharedCheckedAt > RECOVERY_KEYS_EVERY_MS && sharing.refreshShared()) {
+            sharedCheckedAt = now
+        }
+        val vault = engine.state()
+        _state.value = _state.value.copy(sharedKeyrings = sharing.sharedKeyrings(vault))
+        if (engine.repairFiles(sharing.readOnlyKeyrings(vault))) engine.sync()
+    }
 
     /**
      * Keep your recovery key on your keyrings, and say where it is.
@@ -1439,7 +1602,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun turnOnRecoveryKeys() {
         _state.value = _state.value.copy(recoveryKeys = _state.value.recoveryKeys.copy(busy = true))
-        viewModelScope.launch {
+        work {
             try {
                 refreshRecoveryKeys(turnOn = true)
                 showToast("Your recovery code now protects your keyrings.")
@@ -1474,7 +1637,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun adoptBlockedJoin(datasetId: String) {
         val engine = sharing ?: return
         val vault = sync ?: return
-        viewModelScope.launch {
+        work {
             try {
                 val name = engine.adoptAsNewKeyring(datasetId)
                 _state.value = _state.value.copy(blockedJoins = engine.blockedJoins())
@@ -1501,69 +1664,136 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     // ---- Files kept on a password -----------------------------------------
 
     /**
-     * Attach a file the person picked.
+     * Files picked but not yet attached, because Keyweb locked meanwhile.
+     *
+     * Choosing a file leaves the app, and the trip through the system picker
+     * can take longer than Keyweb stays open for. Making somebody find the
+     * files again after unlocking would be punishing them for how long the
+     * picker took.
+     */
+    private var pendingAttachment: Pair<String, List<Uri>>? = null
+
+    /**
+     * Attach the files the person picked.
      *
      * The keyring comes from the item rather than the caller, so a file always
      * lands in the same document as the password it belongs to — which is what
      * makes it travel when the keyring is shared.
      */
-    /**
-     * A file picked but not yet attached, because the Keystore window closed.
-     *
-     * Choosing a file leaves the app, and the trip through the system picker
-     * routinely takes longer than the five minutes the vault key is authorised
-     * for — so this is the one action that hits the expiry more than any
-     * other. Making somebody find the file again after unlocking would be
-     * punishing them for how long the picker took.
-     */
-    private var pendingAttachment: Pair<String, android.net.Uri>? = null
-
-    fun attachFile(itemId: String, uri: android.net.Uri) {
-        val engine = sync ?: return
-        viewModelScope.launch {
+    fun attachFiles(itemId: String, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val engine = sync
+        if (engine == null) {
+            pendingAttachment = itemId to uris
+            return
+        }
+        work {
             try {
-                val bytes = withContext(Dispatchers.IO) {
-                    getApplication<Application>().contentResolver.openInputStream(uri)
-                        ?.use { it.readBytes() }
-                } ?: error("Keyweb couldn't read that file.")
-
-                if (bytes.size > MAX_ATTACHMENT_BYTES) {
-                    _state.value = _state.value.copy(
-                        toast = "That file is %.1f MB. Keyweb can hold files up to %d MB — ".format(
-                            bytes.size / 1024.0 / 1024.0,
-                            MAX_ATTACHMENT_BYTES / 1024 / 1024,
-                        ) + "anything larger would make saving a password slow every time.",
-                    )
-                    return@launch
+                // The ones that can be kept still go in. One that can't is no
+                // reason to make somebody pick the other five again.
+                val problems = mutableListOf<String>()
+                val files = withContext(Dispatchers.IO) {
+                    uris.mapNotNull { uri ->
+                        try {
+                            readPicked(uri)
+                        } catch (cause: CantKeepFile) {
+                            problems += cause.message.orEmpty()
+                            null
+                        }
+                    }
                 }
-
-                val name = displayName(uri) ?: "file"
-                val keyringId = _state.value.vault.items[itemId]?.keyring?.value ?: return@launch
-                val next = engine.attachFile(
-                    itemId = itemId,
-                    keyringId = keyringId,
-                    blobId = blobIdFor(bytes),
-                    name = name,
-                    type = getApplication<Application>().contentResolver.getType(uri)
-                        ?: "application/octet-stream",
-                    data = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
-                    bytes = bytes.size,
-                )
                 pendingAttachment = null
-                publish(next, toast = "$name was added to this password.")
+                val keyringId = _state.value.vault.items[itemId]?.keyring?.value
+                if (files.isEmpty() || keyringId == null) {
+                    _state.value = _state.value.copy(toast = problems.firstOrNull())
+                    return@work
+                }
+                val added = if (files.size == 1) {
+                    "${files.single().name} was added to this password."
+                } else {
+                    "${files.size} files were added to this password."
+                }
+                publish(
+                    engine.saveItem(itemId, keyringId, emptyMap(), files),
+                    toast = (listOf(added) + problems).joinToString(" "),
+                )
                 syncNow()
             } catch (cause: Exception) {
-                if (needsAuthentication(cause)) {
-                    // Kept, and re-run the moment the vault is open again.
-                    pendingAttachment = itemId to uri
-                    relock("Keyweb needed you to unlock again. Your file is still waiting.")
-                } else {
-                    _state.value = _state.value.copy(
-                        toast = cause.message ?: "Keyweb couldn't read that file.",
-                    )
-                }
+                if (!needsAuthentication(cause)) throw cause
+                // Kept, and re-run the moment the vault is open again.
+                pendingAttachment = itemId to uris
+                relock("Keyweb needed you to unlock again. What you picked is still waiting.")
             }
         }
+    }
+
+    /** A picked file that can't go in the vault, and why, in words to show. */
+    private class CantKeepFile(message: String) : Exception(message)
+
+    /**
+     * What a picked file is called, and how big it is if the picker says.
+     *
+     * For the edit form, which lists files before they are read.
+     */
+    fun describePicked(uri: Uri): Pair<String, Long?> = runCatching {
+        getApplication<Application>().contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null,
+            null,
+            null,
+        )?.use { row ->
+            if (!row.moveToFirst()) return@use null
+            (row.getString(0) ?: "file") to (if (row.isNull(1)) null else row.getLong(1))
+        }
+    }.getOrNull() ?: ("file" to null)
+
+    /**
+     * One picked file, ready to store.
+     *
+     * Stops one byte past the limit. It used to read the whole file and then
+     * ask how big it was, so picking a long video ran the phone out of memory
+     * and closed the app instead of saying the file was too big.
+     */
+    private fun readPicked(uri: Uri): AttachedFile {
+        val resolver = getApplication<Application>().contentResolver
+        val (name, size) = describePicked(uri)
+        fun tooBig(bytes: Long?) = CantKeepFile(
+            (if (bytes == null) "$name is too big." else "$name is %.1f MB.".format(bytes / 1024.0 / 1024.0)) +
+                " Keyweb can hold files up to ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB — anything " +
+                "larger would make saving a password slow every time.",
+        )
+        if (size != null && size > MAX_ATTACHMENT_BYTES) throw tooBig(size)
+        val bytes = try {
+            resolver.openInputStream(uri)?.use { it.readAtMost(MAX_ATTACHMENT_BYTES + 1) }
+        } catch (cause: java.io.IOException) {
+            null
+        } catch (cause: SecurityException) {
+            null
+        } ?: throw CantKeepFile("Keyweb couldn't read $name.")
+        if (bytes.size > MAX_ATTACHMENT_BYTES) throw tooBig(null)
+        // Stored exactly like a file whose bytes have not arrived yet.
+        if (bytes.isEmpty()) {
+            throw CantKeepFile("There is nothing in $name, so there is nothing to keep.")
+        }
+        return AttachedFile(
+            blobId = blobIdFor(bytes),
+            name = name,
+            type = resolver.getType(uri) ?: "application/octet-stream",
+            data = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
+            bytes = bytes.size,
+        )
+    }
+
+    private fun java.io.InputStream.readAtMost(limit: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val piece = ByteArray(64 * 1024)
+        while (out.size() < limit) {
+            val read = read(piece, 0, minOf(piece.size, limit - out.size()))
+            if (read < 0) break
+            out.write(piece, 0, read)
+        }
+        return out.toByteArray()
     }
 
     /**
@@ -1588,7 +1818,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
 
     fun removeAttachment(itemId: String, blobId: String) {
         val engine = sync ?: return
-        viewModelScope.launch {
+        work {
             publish(
                 engine.removeAttachment(itemId, blobId),
                 toast = "That file was removed from your vault.",
@@ -1604,8 +1834,8 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      * everything the vault protects, which the screen says before offering it.
      */
     fun saveAttachment(blobId: String, uri: android.net.Uri) {
-        viewModelScope.launch {
-            val data = _state.value.vault.items[blobId]?.field("secret:data") ?: return@launch
+        work {
+            val data = _state.value.vault.items[blobId]?.field("secret:data") ?: return@work
             try {
                 withContext(Dispatchers.IO) {
                     getApplication<Application>().contentResolver.openOutputStream(uri)?.use {
@@ -1618,12 +1848,6 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
-
-    /** The name the picker gave the file, which is all we have to call it. */
-    private fun displayName(uri: android.net.Uri): String? =
-        getApplication<Application>().contentResolver
-            .query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
 
     // ---- Sharing a keyring ------------------------------------------------
     //
@@ -1643,7 +1867,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     /** The six characters naming this person, for reading aloud to someone. */
     fun showSharingKey() {
         val engine = sharing ?: return
-        viewModelScope.launch {
+        work {
             try {
                 _state.value = _state.value.copy(sharingKey = engine.myFingerprint())
             } catch (cause: Exception) {
@@ -1671,12 +1895,12 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                 busy = datasetId != null,
             )
         }
-        viewModelScope.launch {
+        work {
             val pending = runCatching { engine.pendingInvites(keyringId) }
                 .getOrDefault(emptyList())
             if (datasetId == null) {
                 setShare { it.copy(pending = pending, busy = false) }
-                return@launch
+                return@work
             }
             val members = runCatching { engine.members(datasetId) }.getOrNull()
             refreshReadOnly()
@@ -1705,7 +1929,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun shareKeyring(keyringId: String, email: String, role: SharingRole) {
         val engine = sharing ?: return
         setShare { it.copy(busy = true, error = null) }
-        viewModelScope.launch {
+        work {
             try {
                 val link = engine.shareKeyring(keyringId, email, role)
                 setShare { it.copy(link = link, busy = false) }
@@ -1743,7 +1967,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(
             multiShare = pending.copy(busy = true, error = null),
         )
-        viewModelScope.launch {
+        work {
             try {
                 val link = engine.shareKeyrings(pending.keyringIds, email, role)
                 _state.value = _state.value.copy(
@@ -1763,7 +1987,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun cancelInvite(exchangeId: String) {
         val engine = sharing ?: return
         val keyringId = _state.value.share.keyringId ?: return
-        viewModelScope.launch {
+        work {
             runCatching { engine.cancelInvite(exchangeId) }
             openSharing(keyringId)
         }
@@ -1781,7 +2005,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         val engine = sharing ?: return
         val datasetId = _state.value.share.datasetId ?: return
         setShare { it.copy(busy = true, error = null) }
-        viewModelScope.launch {
+        work {
             try {
                 val link = engine.proposeOwnership(datasetId, keyId, email.orEmpty())
                 setShare { it.copy(busy = false, handoverLink = link) }
@@ -1796,7 +2020,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         val datasetId = _state.value.share.datasetId ?: return
         val keyringId = _state.value.share.keyringId ?: return
         setShare { it.copy(busy = true, error = null) }
-        viewModelScope.launch {
+        work {
             try {
                 engine.setRole(datasetId, keyId, role)
                 openSharing(keyringId)
@@ -1811,7 +2035,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         val datasetId = _state.value.share.datasetId ?: return
         val keyringId = _state.value.share.keyringId ?: return
         setShare { it.copy(busy = true, error = null) }
-        viewModelScope.launch {
+        work {
             try {
                 engine.revoke(datasetId, keyId)
                 openSharing(keyringId)
@@ -1825,7 +2049,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun stopSharing(keyringId: String) {
         val engine = sync ?: return
         val sharingEngine = sharing
-        viewModelScope.launch {
+        work {
             val name = _state.value.vault.keyrings[keyringId]?.name?.value ?: "That keyring"
             try {
                 val datasetId = datasetOf(engine.state().keyrings[keyringId])
@@ -1836,7 +2060,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                         showToast(
                             "Keyweb couldn't see who has this keyring, so it is still shared.",
                         )
-                        return@launch
+                        return@work
                     }
                     for (member in members) {
                         if (member.you) continue
@@ -1845,7 +2069,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                         } catch (cause: Exception) {
                             val who = member.email ?: "someone"
                             showToast("Keyweb couldn't remove $who. The keyring is still shared.")
-                            return@launch
+                            return@work
                         }
                     }
                 }
@@ -1865,7 +2089,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     /** Stop carrying a keyring somebody else shared. Theirs is untouched. */
     fun leaveKeyring(keyringId: String) {
         val engine = sync ?: return
-        viewModelScope.launch {
+        work {
             val name = _state.value.vault.keyrings[keyringId]?.name?.value ?: "That keyring"
             val next = engine.leaveKeyring(keyringId)
             setShare { ShareUiState() }
@@ -1913,7 +2137,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
          */
         ShareLinks.parseOwnership(url)?.let { transfer ->
             val engine = sharing ?: return@let
-            viewModelScope.launch {
+            work {
                 try {
                     engine.acceptOwnership(transfer)
                     showToast("That keyring is yours now. You can invite and remove people on it.")
@@ -1959,7 +2183,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         val invite = _state.value.share.invite ?: return
         val engine = sharing ?: return
         setShare { it.copy(busy = true, error = null) }
-        viewModelScope.launch {
+        work {
             try {
                 val fingerprint = engine.myFingerprint()
                 val url = GrantBrowser.shareGrantUrl(
@@ -2024,7 +2248,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         val invite = _state.value.share.invite ?: return
         val engine = sharing ?: return
         setShare { it.copy(busy = true, error = null) }
-        viewModelScope.launch {
+        work {
             try {
                 val link = engine.joinFromLink(
                     invitation = invite.invitation,
@@ -2063,7 +2287,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun previewShareResponse(response: SharingPublicKeyResponseV1) {
         val engine = sharing ?: return
         setShare { ShareUiState(stage = ShareStage.CONFIRM_ACCEPT, reply = response) }
-        viewModelScope.launch {
+        work {
             try {
                 val preview = engine.previewResponse(response)
                 setShare { it.copy(preview = preview) }
@@ -2077,7 +2301,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun acceptShareResponse(response: SharingPublicKeyResponseV1) {
         val engine = sharing ?: return
         setShare { ShareUiState(stage = ShareStage.ACCEPTING, reply = response) }
-        viewModelScope.launch {
+        work {
             try {
                 val accepted = engine.acceptResponse(response)
                 setShare { it.copy(stage = ShareStage.ACCEPTED, accepted = accepted) }
@@ -2117,7 +2341,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun refreshImportFiles(interactive: Boolean = true) {
         setImport { it.copy(busy = true, error = null) }
-        viewModelScope.launch {
+        work {
             try {
                 val files = driveClient().listFiles()
                     // Keyweb's own backup carries a marker and is not something
@@ -2156,7 +2380,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun openLocalFile(uri: android.net.Uri) {
         setImport { it.copy(busy = true, error = null) }
-        viewModelScope.launch {
+        work {
             try {
                 val resolver = getApplication<Application>().contentResolver
                 val name = withContext(Dispatchers.IO) {
@@ -2185,7 +2409,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun openImportFile(fileId: String) {
         val name = _state.value.import.files.firstOrNull { it.fileId == fileId }?.name.orEmpty()
         setImport { it.copy(busy = true, error = null) }
-        viewModelScope.launch {
+        work {
             try {
                 pendingBytes = driveClient().readBytes(fileId)
                 setImport {
@@ -2207,14 +2431,14 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun unlockImportFile(password: String) {
         val bytes = pendingBytes ?: return
         setImport { it.copy(busy = true, error = null) }
-        viewModelScope.launch {
+        work {
             try {
                 val file = withContext(Dispatchers.Default) { KdbxReader.read(bytes, password) }
                 if (file.entries.isEmpty()) {
                     setImport {
                         it.copy(busy = false, error = "That file opened, but there were no passwords in it.")
                     }
-                    return@launch
+                    return@work
                 }
                 pendingFile = file
                 val rings = sync?.state()?.keyrings?.values
@@ -2236,6 +2460,10 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                         skipped = file.skipped,
                         oversized = file.oversized,
                         versions = file.versions,
+                        attached = file.files,
+                        attachedBytes = file.fileBytes,
+                        unreadable = file.unreadable,
+                        pastFiles = file.pastFiles,
                         busy = false,
                     )
                 }
@@ -2272,7 +2500,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         setImport { it.copy(busy = true) }
-        viewModelScope.launch {
+        work {
             try {
                 // Insertion-ordered: `fallback` below takes the first
                 // value, and a plain HashMap made "first" an arbitrary
@@ -2512,7 +2740,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         }
         setScan { it.copy(busy = true, error = null) }
 
-        viewModelScope.launch {
+        work {
             try {
                 val ops = mutableListOf<VaultOp>()
                 val ring = when {
@@ -2534,7 +2762,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                     keyringId != null -> keyringId
                     else -> {
                         setScan { it.copy(busy = false, error = "Choose a keyring first.") }
-                        return@launch
+                        return@work
                     }
                 }
 
@@ -2624,7 +2852,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      * the thing being escaped from. The screen says so, and so does the file.
      */
     fun writeExport(uri: android.net.Uri, asCsv: Boolean) {
-        viewModelScope.launch {
+        work {
             try {
                 val exported = withContext(Dispatchers.Default) {
                     exportVault(_state.value.vault, java.time.Instant.now().toString())
@@ -2660,7 +2888,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun writeBackupFile(uri: android.net.Uri) {
         val engine = sync ?: return
         val identity = sharingIdentity
-        viewModelScope.launch {
+        work {
             try {
                 if (identity == null) error("Turn on backup first, so Keyweb knows who you are.")
                 val you = identity.getOrCreate()
@@ -2692,7 +2920,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun openBackupFile(uri: android.net.Uri, code: String) {
         val engine = sync ?: return
         val store = storage ?: return
-        viewModelScope.launch {
+        work {
             try {
                 val secret = RecoveryCode.parse(code)
                 val text = withContext(Dispatchers.IO) {
@@ -2734,10 +2962,13 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      * cannot read it and therefore has no business deciding it is worthless.
      */
     fun replaceBackupFromThisPhone() {
-        val engine = sync ?: return
-        viewModelScope.launch {
+        val store = storage ?: return
+        work {
             try {
-                val local = engine.state()
+                // The index alone, which is what this file is. Every keyring
+                // has its own, and copying them all in here would leave a
+                // keyring somebody shared with you behind after leaving it.
+                val local = store.readState()
                 // No expected version: this is the deliberate overwrite, and
                 // the thing it is overwriting is by definition not ours.
                 remote.write(local, null)
@@ -2758,11 +2989,11 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
      * copies exist and when each was written.
      */
     fun describeBackupFile() {
-        viewModelScope.launch {
+        work {
             val secret = storedSecret()
             if (secret == null) {
                 showToast("No backup set up on this phone.")
-                return@launch
+                return@work
             }
             try {
                 val remote = DriveVaultRemote(driveClient(), VaultEnvelopeCipher.forRecoveryCode(secret))
@@ -2799,6 +3030,12 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         const val RECOVERY_SECRET_KEY = "recovery-secret"
         const val RECOVERY_KEYS_EVERY_MS = 10 * 60_000L
         const val CHOSEN_BACKUP_KEY = "chosen-backup-file"
+
+        /** The Google account somebody chose, when Google's own pick was wrong. */
+        const val GOOGLE_ACCOUNT_KEY = "google-account"
+
+        /** Backup is on without this phone ever having been given the code. */
+        const val JOINED_WITH_PASSKEY_KEY = "joined-with-passkey"
     }
 }
 

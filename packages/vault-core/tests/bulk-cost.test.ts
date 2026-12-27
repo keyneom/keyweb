@@ -28,12 +28,12 @@ class CountingStorage extends MemoryVaultStorage {
     return super.readState();
   }
 
-  override async commit(op: VaultOp, next: VaultState): Promise<void> {
+  override async commit(op: VaultOp, next: VaultState): Promise<VaultState> {
     this.commits += 1;
     return super.commit(op, next);
   }
 
-  override async commitAll(ops: readonly VaultOp[], next: VaultState): Promise<void> {
+  override async commitAll(ops: readonly VaultOp[], next: VaultState): Promise<VaultState> {
     this.batches += 1;
     return super.commitAll(ops, next);
   }

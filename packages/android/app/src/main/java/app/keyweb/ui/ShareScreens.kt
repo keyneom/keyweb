@@ -115,7 +115,8 @@ fun ShareKeyringScreen(
             Text("Share $keyringName", style = MaterialTheme.typography.titleLarge)
             Text(
                 "Everyone you share this keyring with sees every password in it, and any " +
-                    "you add later.",
+                    "you add later. They won't see deleted ones, or what a password used to be: " +
+                    "those are removed when they join, for you as well.",
                 color = colors.muted,
                 modifier = Modifier.padding(bottom = 12.dp),
             )
@@ -626,7 +627,9 @@ fun MultiShareSheet(
                 Text(
                     "They see every password in " +
                         (if (names.size == 1) "it" else "these") +
-                        ", and any you add later. One link covers all of them.",
+                        ", and any you add later. They won't see deleted ones, or what a " +
+                        "password used to be: those are removed when they join, for you as " +
+                        "well. One link covers all of them.",
                     color = colors.muted,
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(bottom = 12.dp),

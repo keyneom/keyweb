@@ -99,6 +99,12 @@ narrow it if that ever matters.
 
 Android does not appear here, and does not need to. See below.
 
+The built page also says which other sites it may load from, in the
+`contentPolicy` plugin in `packages/web/vite.config.ts`. Anything new from Google
+(another script, another picker view) has to be added there or the browser will
+refuse it. The dev server doesn't apply the policy, so check with a build:
+`npm run build` and then `vite preview`.
+
 ## Two OAuth clients, one project, one API key
 
 This is the part that looks wrong until you see why it works.

@@ -1,6 +1,7 @@
 import type { Hlc } from "./hlc.js";
 import type { HistoryEntry, ItemField, Reg, VaultState } from "./model.js";
 import {
+  withoutForgotten,
   capHistory,
   itemsOf,
   keyringsOf,
@@ -47,6 +48,20 @@ export type VaultOp =
   | { kind: "item.purge"; opId: string; ts: Hlc; itemId: string }
   | { kind: "item.restore"; opId: string; ts: Hlc; itemId: string }
   | { kind: "item.move"; opId: string; ts: Hlc; itemId: string; keyringId: string }
+  /**
+   * Drop what an item's fields held before the writes named in [upTo].
+   *
+   * The values themselves are named rather than "everything so far", so that
+   * replaying this on a device that has moved on forgets the same things and
+   * nothing since.
+   */
+  | {
+      kind: "item.forget";
+      opId: string;
+      ts: Hlc;
+      itemId: string;
+      upTo: Record<ItemField, Hlc>;
+    }
   | { kind: "keyring.put"; opId: string; ts: Hlc; keyringId: string; name: string }
   | { kind: "keyring.delete"; opId: string; ts: Hlc; keyringId: string }
   /**
@@ -124,7 +139,7 @@ export function applyOp(state: VaultState, op: VaultOp): VaultState {
         }
         fields[field] = winner;
       }
-      const next = {
+      const next = withoutForgotten({
         ...existing,
         keyring: pickReg(existing.keyring, reg(op.keyringId, op.ts)) ?? reg(op.keyringId, op.ts),
         // Saving an item revives it if it was deleted earlier. Losing a save is
@@ -133,7 +148,7 @@ export function applyOp(state: VaultState, op: VaultOp): VaultState {
         deleted: pickReg(existing.deleted, reg(false, op.ts)) ?? reg(false, op.ts),
         fields,
         history,
-      };
+      });
       return { ...state, items: { ...itemsOf(state), [op.itemId]: next } };
     }
     case "item.delete":
@@ -162,6 +177,16 @@ export function applyOp(state: VaultState, op: VaultOp): VaultState {
         fields,
         history: [],
       };
+      return { ...state, items: { ...itemsOf(state), [op.itemId]: next } };
+    }
+    case "item.forget": {
+      const existing = itemsOf(state)[op.itemId];
+      if (!existing) return state;
+      const forgotten: Record<ItemField, Hlc> = { ...existing.forgotten };
+      for (const [field, ts] of Object.entries(op.upTo)) {
+        if ((forgotten[field] ?? "") < ts) forgotten[field] = ts;
+      }
+      const next = withoutForgotten({ ...existing, forgotten });
       return { ...state, items: { ...itemsOf(state), [op.itemId]: next } };
     }
     case "item.move": {

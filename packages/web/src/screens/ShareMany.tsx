@@ -41,7 +41,8 @@ export function ShareMany({
       </p>
       <p className="hint">
         They see every password in {names.length === 1 ? "it" : "these"}, and any you add later.
-        One link covers all of them.
+        They won't see deleted ones, or what a password used to be: those are removed when they
+        join, for you as well. One link covers all of them.
       </p>
 
       {error && (

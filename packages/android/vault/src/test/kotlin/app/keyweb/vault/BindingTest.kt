@@ -112,11 +112,11 @@ class BindingTest {
                 ops: List<VaultOp>,
                 nextState: VaultState,
                 documentId: String,
-            ) {
+            ): VaultState {
                 // Refuse the second write, exactly as a crash would.
                 if (seen.isNotEmpty()) error("crashed")
                 seen += documentId
-                rig.storage.commitAll(ops, nextState, documentId)
+                return rig.storage.commitAll(ops, nextState, documentId)
             }
         }
         val sync = VaultSync(storage = failing, remote = rig.vaultRemote, clock = Clock("test"))

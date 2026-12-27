@@ -29,8 +29,9 @@ import javax.crypto.spec.GCMParameterSpec
  *  - device credential (PIN, pattern, password) is accepted alongside
  *    biometrics, so a failed or unavailable sensor is not a lockout.
  *
- * One authentication authorises the key for [AUTH_VALIDITY_SECONDS], which is
- * what makes "unlock the vault, then use it" work without a prompt per write.
+ * One authentication authorises the key for [AUTH_VALIDITY_SECONDS]. That is
+ * long enough to open the vault's own key and nothing more is asked of it —
+ * see `SessionKey.kt` for what locks the passwords themselves.
  */
 private const val KEY_ALIAS = "keyweb-vault-v1"
 private const val KEYSTORE = "AndroidKeyStore"

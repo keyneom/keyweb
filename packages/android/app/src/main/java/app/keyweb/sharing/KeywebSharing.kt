@@ -5,7 +5,12 @@ import app.keyweb.data.VaultDao
 import app.keyweb.vault.VAULT_DOCUMENT
 import app.keyweb.vault.VaultState
 import app.keyweb.vault.VaultSync
+import app.keyweb.vault.boundDatasets
 import app.keyweb.vault.datasetOf
+import app.keyweb.vault.holdsEarlier
+import app.keyweb.vault.remembersForgotten
+import com.keyneom.synckit.core.SyncKitError
+import com.keyneom.synckit.core.SyncKitErrorCode
 import com.keyneom.synckit.crypto.SyncKitJson
 import com.keyneom.synckit.sharing.SharedBackupAdditionalKeyV1
 import com.keyneom.synckit.sharing.SharedBackupController
@@ -45,6 +50,9 @@ private const val JOINED_KEY = "sharing:joined-datasets"
 private const val MEMBER_EMAILS_KEY = "sharing:member-emails"
 private const val ROLES_KEY = "sharing:roles"
 
+/** Set once this device has looked for shared keyrings its list doesn't have. */
+private const val LOOKED_KEY = "sharing:looked-for-shares"
+
 /** The recovery key this device attaches, once made. Same name as the web's. */
 private const val RECOVERY_KEY_META = "participant-recovery-key"
 
@@ -72,7 +80,7 @@ private val Roles = MapSerializer(String.serializer(), SharingRole.serializer())
 /** A keyring shared with someone, as a person needs to see it. */
 data class Member(
     val keyId: String,
-    /** Six characters the two of them can read to each other to check. */
+    /** A short code the two of them can read to each other to check. */
     val fingerprint: String,
     val role: SharingRole,
     /** Known only on the device that did the inviting. */
@@ -124,7 +132,7 @@ class KeywebSharing(
     /** Shares waiting because their keyring id is already used here. */
     fun blockedJoins(): List<BlockedJoin> = blocked
 
-    /** Six characters naming this device's owner, for reading aloud. */
+    /** The code naming this device's owner, for reading aloud. */
     suspend fun myFingerprint(): String =
         KeywebSharingIdentity.fingerprint(identity.getOrCreate().publicKey.keyId)
 
@@ -238,10 +246,87 @@ class KeywebSharing(
     suspend fun ensureOwnFiles(): List<String> {
         val unbound = sync.state().keyrings.values
             .filter { !it.deleted.value && datasetOf(it) == null }
-        return unbound.map { ensureDataset(it.id) }
+        finishOwnFiles()
+        // Only you can read a file made here, so earlier passwords go with it.
+        return unbound.map { ensureDataset(it.id, keepHistory = true) }
     }
 
-    private suspend fun ensureDataset(keyringId: String): String {
+    /**
+     * Send the files that were promised and never made.
+     *
+     * A keyring is given its file's id first and the file second, and losing
+     * the connection in between left it with an id and no file. It has an id,
+     * so nothing tried again: its passwords stayed on this phone, "still to
+     * back up", and on every other device it was a name with nothing in it.
+     *
+     * Known by this phone holding the passwords and never having seen the
+     * file, which is true of nobody else's keyring.
+     */
+    private suspend fun finishOwnFiles() {
+        val vault = sync.documentState(VAULT_DOCUMENT)
+        val waiting = sync.notArrived().toSet()
+        val roles = roles()
+        for (binding in boundDatasets(vault)) {
+            val role = roles[binding.datasetId]
+            if (binding.keyringId in waiting || (role != null && role != SharingRole.OWNER)) continue
+            if (seen(binding.datasetId)) continue
+            try {
+                ensurePublished(binding.datasetId)
+                rememberRole(binding.datasetId, SharingRole.OWNER)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Offline again, or it turned out to be somebody else's.
+            }
+        }
+    }
+
+    /** Has this device ever opened or made this file? */
+    private suspend fun seen(datasetId: String): Boolean =
+        runCatching { controller.getDatasetTrust(datasetId) }.isSuccess
+
+    /**
+     * Look, once per device, for keyrings shared with you that the list lacks.
+     *
+     * The list is kept in your backup, and a keyring joined on a phone that
+     * was lost before its next backup was never on it. The file is still
+     * shared with you and still opens with your key, so it is picked up as if
+     * the link had just been answered.
+     *
+     * One you removed is not brought back, and nor is one of your own: a file
+     * of yours that no keyring points at is one you stopped using.
+     */
+    suspend fun findSharedWithMe() {
+        if (readMeta(LOOKED_KEY) != null) return
+        val mine = identity.getOrCreate().publicKey.keyId
+        val vault = sync.documentState(VAULT_DOCUMENT)
+        val joined = joined().toMutableList()
+        val known = vault.keyrings.values.mapNotNullTo(mutableSetOf(INDEX_DATASET_ID)) { datasetOf(it) }
+        joined.mapTo(known) { it.datasetId }
+        var sure = true
+        for (file in controller.listDatasets()) {
+            if (file.datasetId in known) continue
+            try {
+                val keyring = controller.adoptDataset(file.datasetId).value.keyrings.values
+                    .firstOrNull { !it.deleted.value } ?: continue
+                val role = controller.getDatasetParticipants(file.datasetId).participants
+                    .firstOrNull { it.keyId == mine }?.role ?: continue
+                if (role == SharingRole.OWNER || vault.keyrings[keyring.id]?.deleted?.value == true) continue
+                joined += JoinedDataset(file.datasetId, keyring.name.value, role)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (cause: Exception) {
+                // Not opening with your key is an answer. Not being reached isn't.
+                val answered = cause is SyncKitError && cause.httpStatus == null &&
+                    cause.code != SyncKitErrorCode.NETWORK
+                if (!answered) sure = false
+            }
+        }
+        writeMeta(JOINED_KEY, json.encodeToString(JoinedDatasets, joined))
+        if (sure) writeMeta(LOOKED_KEY, "yes")
+    }
+
+    private suspend fun ensureDataset(keyringId: String, keepHistory: Boolean = false): String {
         val existing = datasetOf(sync.state().keyrings[keyringId])
         if (existing != null) {
             ensurePublished(existing)
@@ -250,7 +335,7 @@ class KeywebSharing(
         // A fresh id every time, never reused. Re-binding to a retired dataset
         // would resurrect whatever it still held, deleted passwords included.
         val datasetId = "keyweb-${UUID.randomUUID()}"
-        sync.bindKeyring(keyringId, datasetId)
+        sync.bindKeyring(keyringId, datasetId, keepHistory = keepHistory)
         ensurePublished(datasetId)
         // We made it, so we own it. Recorded here so the keyring is never
         // treated as read-only in the window before anybody asks Drive.
@@ -265,7 +350,12 @@ class KeywebSharing(
         } catch (cause: Exception) {
             if (!isMissing(cause)) throw cause
         }
-        controller.createDataset(datasetId, sync.documentState(datasetId))
+        // A file is only ever made from passwords this device has. One it is
+        // still waiting for exists somewhere, and an empty one made here would
+        // be found first from then on and hide it.
+        val held = sync.documentState(datasetId)
+        check(held.keyrings.isNotEmpty()) { "That keyring's passwords haven't reached this phone yet." }
+        controller.createDataset(datasetId, held)
     }
 
     // ---- The recipient's half ----
@@ -340,6 +430,7 @@ class KeywebSharing(
                     "Ask them to use the newest link you sent.",
             )
 
+        leaveOnlyWhatIsListed(invite.invitation.requestedGrants.map { it.datasetId })
         val results = controller.acceptKeyResponseFromPayload(
             invitation = invite.invitation,
             response = response,
@@ -364,6 +455,30 @@ class KeywebSharing(
             keyId = response.keyId,
             fingerprint = KeywebSharingIdentity.fingerprint(response.keyId),
         )
+    }
+
+    /**
+     * Take earlier and deleted passwords out of files somebody is being let into.
+     *
+     * Done here rather than when the link is made, because an invitation
+     * nobody answers should cost nothing, and because this is the last moment
+     * at which they still can't read the file. What the file holds is looked
+     * at again afterwards: a save can be refused or lost to the network, and
+     * giving them a key to it regardless is the one mistake that can't be
+     * taken back. Older copies of the file stay shut to them, since each save
+     * has its own key.
+     */
+    private suspend fun leaveOnlyWhatIsListed(datasetIds: List<String>) {
+        sync.sync()
+        sync.forgetEarlier(datasetIds)
+        sync.sync()
+        for (datasetId in datasetIds) {
+            val there = controller.adoptDataset(datasetId).value
+            check(!remembersForgotten(there, sync.documentState(datasetId)) && !holdsEarlier(there)) {
+                "Keyweb couldn't take the old passwords out of that keyring yet, so nobody was " +
+                    "let in. Check your connection and open their reply again."
+            }
+        }
     }
 
     /**
@@ -525,6 +640,47 @@ class KeywebSharing(
                 }
             }
             .toSet()
+    }
+
+    /**
+     * Ask each keyring's own file who can read it.
+     *
+     * Accepting somebody's reply is recorded on the device that accepted it,
+     * and nowhere else. So a keyring shared from the laptop looked private on
+     * the phone, indefinitely. The file lists everyone its key is wrapped to,
+     * and that is the same answer whichever device asks.
+     *
+     * One request per keyring, so not on every sync. Returns false when any of
+     * them could not be read, in which case what was known before still stands.
+     */
+    suspend fun refreshShared(): Boolean {
+        val mine = identity.getOrCreate().publicKey.keyId
+        val known = sharedDatasets().toMutableSet()
+        var complete = true
+        for (ring in sync.state().keyrings.values) {
+            val datasetId = datasetOf(ring)
+            if (ring.deleted.value || datasetId == null) continue
+            try {
+                val participants = controller.getDatasetParticipants(datasetId).participants
+                if (participants.any { it.keyId != mine }) known += datasetId else known -= datasetId
+                // What you may do with it was only written down where you
+                // joined. A phone that doesn't know lets you edit a keyring
+                // you can only look at, and the change goes nowhere.
+                participants.firstOrNull { it.keyId == mine }?.let { rememberRole(datasetId, it.role) }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                complete = false
+            }
+        }
+        writeMeta(SHARED_KEY, json.encodeToString(SharedDatasetIds, known.toList()))
+        return complete
+    }
+
+    /** Does this keyring's own file say that nobody else can open it? */
+    suspend fun onlyMe(datasetId: String): Boolean {
+        val mine = identity.getOrCreate().publicKey.keyId
+        return controller.getDatasetParticipants(datasetId).participants.all { it.keyId == mine }
     }
 
     /** Nobody else holds this keyring's key any more. */

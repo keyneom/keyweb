@@ -7,7 +7,12 @@ import {
   type SyncEnvelopeV1,
   type V1KeyMetadata,
 } from "@keyneom/sync-kit/crypto";
-import { createWebPasskeyProvider } from "@keyneom/sync-kit/keys/web-passkey";
+import { WebPasskeyProvider, type WebPasskeyKeyMetadata } from "@keyneom/sync-kit/keys/web-passkey";
+import type { WebCryptoSharingIdentity } from "@keyneom/sync-kit/sharing/web-crypto";
+import {
+  unlockProtectedSharingIdentityV1,
+  type ProtectedSharingIdentityV1,
+} from "@keyneom/sync-kit/sharing/web-passkey";
 import type { SyncCodec } from "@keyneom/sync-kit/core";
 import {
   fingerprint,
@@ -17,6 +22,13 @@ import {
 } from "@keyweb/vault-core";
 import type { VaultCipher } from "@keyweb/vault-idb";
 import { keywebRpId, keywebV1Profile } from "./profile";
+import { keywebSharingProfile } from "./sharing/identity";
+import {
+  importSharingKey,
+  recordMetadata,
+  sharingKeyBytes,
+  type SharingWrappingKey,
+} from "./sharing/passkey";
 
 /**
  * Encryption at rest, keyed by a passkey.
@@ -56,6 +68,13 @@ export type UnlockedVault = {
   cipher: VaultCipher;
   /** Drop the key from memory. The vault becomes unreadable until unlocked. */
   lock(): void;
+  /**
+   * A key for wrapping a sharing identity, from the same touch.
+   *
+   * Used only for an account that has no sharing identity yet, so that making
+   * one does not mean another passkey and another prompt.
+   */
+  sharing?: SharingWrappingKey;
 };
 
 export function passkeySupported(): boolean {
@@ -91,15 +110,20 @@ export async function unlockVault(
     );
   }
 
-  const keyProvider = createWebPasskeyProvider(keywebV1Profile, {
-    rpId: options.rpId ?? keywebRpId(),
-    backend,
-    ...(options.navigator ? { navigator: options.navigator } : {}),
-    ...(options.secureContext ? { secureContext: options.secureContext } : {}),
+  // The passkey gives one secret per touch, and any number of keys can be
+  // derived from it. Both are taken now, because asking again is a prompt.
+  const sharingSalt = backend.randomBytes(32);
+  let sharingKey: Uint8Array | null = null;
+  const keyProvider = new WebPasskeyProvider<CryptoKey>(keywebV1Profile, {
+    ...passkeyOptions(options),
+    deriveKey: async (secret, salt) => {
+      sharingKey = await sharingKeyBytes(secret, sharingSalt);
+      return deriveContentKey(keywebV1Profile, secret, salt, backend);
+    },
   });
 
   let key: CryptoKey;
-  let metadata;
+  let metadata: WebPasskeyKeyMetadata;
   if (sealedState === null) {
     const created = await keyProvider.create();
     key = created.key;
@@ -110,17 +134,70 @@ export async function unlockVault(
     metadata = stateCrypto.metadataFromEnvelope(envelope);
   }
 
-  const cipher: VaultCipher = {
+  return {
+    cipher: cipherWith(key, metadata),
+    lock: () => keyProvider.clear(),
+    ...(sharingKey
+      ? { sharing: { metadata: { ...metadata, kdfSalt: sharingSalt }, key: sharingKey } }
+      : {}),
+  };
+}
+
+function passkeyOptions(options: UnlockOptions) {
+  return {
+    rpId: options.rpId ?? keywebRpId(),
+    ...(options.navigator ? { navigator: options.navigator } : {}),
+    ...(options.secureContext ? { secureContext: options.secureContext } : {}),
+  };
+}
+
+function cipherWith(key: CryptoKey, metadata: V1KeyMetadata): VaultCipher {
+  return {
     sealState: (state) => stateCrypto.encrypt(state, key, metadata),
     sealStateAt: (state, updatedAt) => sealAt(state, key, metadata, updatedAt),
     openState: (stored) => stateCrypto.decrypt(asEnvelope(stored), key),
     sealOp: (op) => opCrypto.encrypt(op, key, metadata),
     openOp: (stored) => opCrypto.decrypt(asEnvelope(stored), key),
   };
+}
 
+/**
+ * Become yourself on a new browser, with one touch of the passkey you have.
+ *
+ * Opens your sharing identity, which every file in the backup is wrapped to,
+ * and from the same touch gives this browser a lock for its own copy. So a new
+ * browser needs neither a passkey of its own nor a second prompt, and from then
+ * on the same passkey opens it every day.
+ */
+export async function unlockAsYou(
+  record: ProtectedSharingIdentityV1,
+  options: UnlockOptions = {},
+): Promise<{ vault: UnlockedVault; identity: WebCryptoSharingIdentity; sharing: SharingWrappingKey }> {
+  const vaultSalt = backend.randomBytes(32);
+  let vaultKey: CryptoKey | null = null;
+  let sharingKey: Uint8Array | null = null;
+  const provider = new WebPasskeyProvider<CryptoKey>(keywebSharingProfile, {
+    ...passkeyOptions(options),
+    deriveKey: async (secret, salt) => {
+      vaultKey = await deriveContentKey(keywebV1Profile, secret, vaultSalt, backend);
+      sharingKey = await sharingKeyBytes(secret, salt);
+      return importSharingKey(sharingKey);
+    },
+  });
+  const metadata = recordMetadata(record);
+  // Proved by opening it before anything is locked with the other key.
+  const identity = await unlockProtectedSharingIdentityV1(
+    record,
+    await provider.unlockMetadata(metadata),
+  );
+  if (!vaultKey || !sharingKey) throw new Error("The passkey gave no key.");
   return {
-    cipher,
-    lock: () => keyProvider.clear(),
+    identity,
+    sharing: { metadata, key: sharingKey },
+    vault: {
+      cipher: cipherWith(vaultKey, { ...metadata, kdfSalt: vaultSalt }),
+      lock: () => provider.clear(),
+    },
   };
 }
 
@@ -157,13 +234,7 @@ export async function createLocalCipher(
     kdfSalt: salt,
   };
   const key = await deriveContentKey(keywebV1Profile, localKey, salt, backend);
-  return {
-    sealState: (state) => stateCrypto.encrypt(state, key, metadata),
-    sealStateAt: (state, updatedAt) => sealAt(state, key, metadata, updatedAt),
-    openState: (stored) => stateCrypto.decrypt(asEnvelope(stored), key),
-    sealOp: (op) => opCrypto.encrypt(op, key, metadata),
-    openOp: (stored) => opCrypto.decrypt(asEnvelope(stored), key),
-  };
+  return cipherWith(key, metadata);
 }
 
 /**
@@ -197,13 +268,7 @@ export async function createRecoveryCipher(
     metadata.kdfSalt,
     backend,
   );
-  return {
-    sealState: (state) => stateCrypto.encrypt(state, key, metadata),
-    sealStateAt: (state, updatedAt) => sealAt(state, key, metadata, updatedAt),
-    openState: (stored) => stateCrypto.decrypt(asEnvelope(stored), key),
-    sealOp: (op) => opCrypto.encrypt(op, key, metadata),
-    openOp: (stored) => opCrypto.decrypt(asEnvelope(stored), key),
-  };
+  return cipherWith(key, metadata);
 }
 
 /**

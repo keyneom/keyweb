@@ -1,5 +1,5 @@
 import type { Hlc, VaultOp, VaultState, VaultStorage } from "@keyweb/vault-core";
-import { applyOp, emptyVault, mergeVaults, VAULT_DOCUMENT } from "@keyweb/vault-core";
+import { emptyVault, mergeVaults, VAULT_DOCUMENT } from "@keyweb/vault-core";
 
 /**
  * IndexedDB implementation of the vault storage contract.
@@ -156,6 +156,8 @@ export class IndexedDbVaultStorage implements VaultStorage {
   readonly #db: IDBDatabase;
   #cipher: VaultCipher;
   readonly #withLock: (fn: () => Promise<unknown>) => Promise<unknown>;
+  /** What each document last held, so joining a write to it needs no decrypt. */
+  readonly #seen = new Map<string, { revision: number; state: VaultState }>();
 
   constructor(db: IDBDatabase, cipher: VaultCipher = plaintextCipher) {
     this.#db = db;
@@ -187,7 +189,41 @@ export class IndexedDbVaultStorage implements VaultStorage {
   }
 
   async readState(documentId: string = VAULT_DOCUMENT): Promise<VaultState> {
-    return this.#decode(await this.#readRow(documentId));
+    return this.#stateOf(documentId, await this.#readRow(documentId));
+  }
+
+  async #stateOf(documentId: string, row: StateRow): Promise<VaultState> {
+    const seen = this.#seen.get(documentId);
+    if (seen && row.revision > 0 && seen.revision === row.revision) return seen.state;
+    const state = await this.#decode(row);
+    this.#seen.set(documentId, { revision: row.revision, state });
+    return state;
+  }
+
+  /**
+   * Join `incoming` into what is stored, and queue `sealedOps` with it.
+   *
+   * Always a join. A commit used to store the state it was handed, which was
+   * worked out from a read made before this lock was taken: another tab, or a
+   * sync in this one, could write in between, and what they wrote was gone.
+   * The revision check could not see it, because it compared against a row
+   * read after the damage was already in hand.
+   */
+  async #join(
+    incoming: VaultState,
+    sealedOps: readonly OutboxRow[],
+    documentId: string,
+  ): Promise<VaultState> {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const row = await this.#readRow(documentId);
+      const joined = mergeVaults(await this.#stateOf(documentId, row), incoming);
+      const sealed = await this.#cipher.sealState(joined);
+      if (await this.#casCommit(row.revision, sealed, sealedOps, documentId)) {
+        this.#seen.set(documentId, { revision: row.revision + 1, state: joined });
+        return joined;
+      }
+    }
+    throw new Error("The vault was being written by another tab. Try again.");
   }
 
   /**
@@ -231,6 +267,7 @@ export class IndexedDbVaultStorage implements VaultStorage {
       }
       tx.objectStore(META).delete(stateKey(documentId));
       await committed(tx);
+      this.#seen.delete(documentId);
     });
   }
 
@@ -269,7 +306,7 @@ export class IndexedDbVaultStorage implements VaultStorage {
     return true;
   }
 
-  commit(op: VaultOp, nextState: VaultState): Promise<void> {
+  commit(op: VaultOp, nextState: VaultState): Promise<VaultState> {
     return this.commitAll([op], nextState);
   }
 
@@ -277,11 +314,9 @@ export class IndexedDbVaultStorage implements VaultStorage {
     ops: readonly VaultOp[],
     nextState: VaultState,
     documentId: string = VAULT_DOCUMENT,
-  ): Promise<void> {
-    if (ops.length === 0) return;
-    await this.#withLock(async () => {
-      const row = await this.#readRow(documentId);
-      const sealedState = await this.#cipher.sealState(nextState);
+  ): Promise<VaultState> {
+    if (ops.length === 0) return this.readState(documentId);
+    return (await this.#withLock(async () => {
       const sealedOps = await Promise.all(
         ops.map(async (op) => ({
           opId: op.opId,
@@ -289,36 +324,15 @@ export class IndexedDbVaultStorage implements VaultStorage {
           document: documentId,
         })),
       );
-      const ok = await this.#casCommit(row.revision, sealedState, sealedOps, documentId);
-      if (!ok) {
-        // Another tab wrote between our read and our write. Re-derive the
-        // state by joining the operations onto whatever is there now, so
-        // neither side's work is lost, and try again.
-        const current = await this.readState(documentId);
-        let rejoined = current;
-        for (const op of ops) rejoined = applyOp(rejoined, op);
-        const row2 = await this.#readRow(documentId);
-        const resealed = await this.#cipher.sealState(rejoined);
-        const retried = await this.#casCommit(row2.revision, resealed, sealedOps, documentId);
-        if (!retried) throw new Error("The vault was being written by another tab. Try again.");
-      }
-    });
+      return this.#join(nextState, sealedOps, documentId);
+    })) as VaultState;
   }
 
   async applyRemote(
     incoming: VaultState,
     documentId: string = VAULT_DOCUMENT,
   ): Promise<VaultState> {
-    return (await this.#withLock(async () => {
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        const row = await this.#readRow(documentId);
-        const current = await this.#decode(row);
-        const joined = mergeVaults(current, incoming);
-        const sealed = await this.#cipher.sealState(joined);
-        if (await this.#casCommit(row.revision, sealed, [], documentId)) return joined;
-      }
-      throw new Error("The vault kept changing while we merged. Try again.");
-    })) as VaultState;
+    return (await this.#withLock(() => this.#join(incoming, [], documentId))) as VaultState;
   }
 
   async pending(documentId: string = VAULT_DOCUMENT): Promise<VaultOp[]> {

@@ -17,6 +17,7 @@ import app.keyweb.data.UnlockResult
 import app.keyweb.data.VaultDatabase
 import app.keyweb.data.VaultKeystore
 import app.keyweb.data.VaultUnlock
+import app.keyweb.data.unlockedCipher
 import app.keyweb.vault.Fields
 import app.keyweb.vault.ItemRecord
 import app.keyweb.vault.field
@@ -77,7 +78,7 @@ class CredentialUnlockActivity : FragmentActivity() {
             }
 
             val found = runCatching { matches() }.getOrNull()
-            if (found == null || found.items.isEmpty()) {
+            if (found == null || found.everything.isEmpty()) {
                 cancel("Keyweb has no password saved for this.")
                 return@launch
             }
@@ -86,8 +87,9 @@ class CredentialUnlockActivity : FragmentActivity() {
                 KeywebTheme {
                     CredentialChooser(
                         asking = found.asking,
-                        guessed = found.guessed,
+                        doubt = GOING_BY_NAME,
                         items = found.items,
+                        everything = found.everything,
                         onPick = ::hand,
                         onCancel = { cancel("That was cancelled.") },
                     )
@@ -113,37 +115,32 @@ class CredentialUnlockActivity : FragmentActivity() {
     }
 
     /**
-     * What could plausibly be meant, and how sure we are about who is asking.
+     * What could plausibly be meant.
      *
-     * [guessed] is the honest part: true when nothing identified the caller
-     * except its package name, reversed into a domain. The chooser says so, so
-     * the person is deciding with the same information this code has rather
-     * than with a confident-looking name it inferred.
+     * Nothing identifies the caller but its package name, reversed into a
+     * domain, and the chooser always says so. It used not to when the name
+     * itself looked like a website: an app calling itself `x.chase.com` was
+     * offered the Chase password with no warning, because the name was also
+     * passed along as if it were the site asking.
      */
     private data class Candidates(
         val items: List<ItemRecord>,
+        val everything: List<ItemRecord>,
         val asking: String,
-        val guessed: Boolean,
     )
 
     private suspend fun matches(): Candidates? = withContext(Dispatchers.IO) {
         if (!VaultKeystore.exists()) return@withContext null
         val database = VaultDatabase.open(applicationContext)
-        val storage = RoomVaultStorage(database.dao(), VaultKeystore.cipher())
-        val items = visibleItems(storage.readState())
-
-        val origin = intent.getStringExtra(EXTRA_ORIGIN)
-        val byOrigin = items.filter { Matching.urlMatches(it.field(Fields.URL), origin) }
-        if (byOrigin.isNotEmpty() && !origin.isNullOrEmpty()) {
-            return@withContext Candidates(byOrigin, origin, guessed = false)
-        }
+        val storage = RoomVaultStorage(database.dao(), unlockedCipher(database.dao()))
+        val items = visibleItems(storage.readForFilling())
 
         val packageName = intent.getStringExtra(EXTRA_PACKAGE)
         val guessed = Matching.domainGuessedFromPackage(packageName)
         Candidates(
             items = items.filter { Matching.urlMatches(it.field(Fields.URL), guessed) },
-            asking = guessed ?: packageName.orEmpty(),
-            guessed = true,
+            everything = items,
+            asking = guessed ?: packageName ?: "this app",
         )
     }
 
@@ -158,7 +155,6 @@ class CredentialUnlockActivity : FragmentActivity() {
     }
 
     companion object {
-        const val EXTRA_ORIGIN = "app.keyweb.credentials.ORIGIN"
         const val EXTRA_PACKAGE = "app.keyweb.credentials.PACKAGE"
     }
 }

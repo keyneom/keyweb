@@ -135,24 +135,6 @@ object VaultPasskey {
             throw Unavailable(explain(cause, "open the passkey that unlocks your backup"), cause)
         }
 
-    /** Make a passkey for this vault, for a backup that has none yet. */
-    suspend fun create(activity: Activity): VaultEnvelopeCipher =
-        try {
-            val created = provider.create(activity, "Keyweb vault")
-            // Derived by the provider, exactly as in `unlock`.
-            VaultEnvelopeCipher.forDerivedKey(
-                created.key,
-                EnvelopeMetadata(
-                    credentialId = created.metadata.credentialId,
-                    rpId = created.metadata.rpId,
-                    prfInput = created.metadata.prfInput,
-                    kdfSalt = created.metadata.kdfSalt,
-                ),
-            )
-        } catch (cause: Exception) {
-            throw Unavailable(explain(cause, "make a passkey for your backup"), cause)
-        }
-
     /**
      * Say what actually went wrong, when the library knows.
      *

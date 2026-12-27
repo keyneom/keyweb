@@ -1,0 +1,25 @@
+{
+  "about": "What the password check must say, on both platforms. Written by hand; nothing regenerates it.",
+  "items": [
+    { "id": "leet", "title": "Forum", "password": "P@ssw0rd1!", "why": "common" },
+    { "id": "run", "title": "Router", "password": "987654321", "why": "common" },
+    { "id": "same-letter", "title": "Old wiki", "password": "aaaaaaaaaaaa", "why": "common" },
+    { "id": "keyboard", "title": "Radio", "password": "1q2w3e4r", "why": "common" },
+    { "id": "site-name", "title": "Netflix", "password": "netflix2024!", "why": "guessable" },
+    { "id": "own-name", "title": "Gym", "username": "mariajones@example.com", "password": "Mariajones99", "why": "guessable" },
+    { "id": "host-name", "title": "Bills", "url": "https://www.edison.example/pay", "password": "Edison#77", "why": "guessable" },
+    { "id": "short", "title": "Library", "password": "kT9!xQ2p", "why": "short" },
+    { "id": "pin", "title": "Debit card", "password": "7302", "why": null },
+    { "id": "long", "title": "Bank", "password": "vR8#mKq2!zLw9Tn", "why": null },
+    { "id": "words", "title": "Email", "password": "correct horse battery staple", "why": null },
+    { "id": "contains-site-but-long", "title": "Netflix kids", "password": "netflix-harbour-velvet-19", "why": null },
+    { "id": "shop-a", "title": "Shop A", "url": "https://shop-a.example", "password": "Tulip-Anchor-Mosaic-4", "why": null },
+    { "id": "shop-b", "title": "Shop B", "url": "https://shop-b.example", "password": "Tulip-Anchor-Mosaic-4", "why": null },
+    { "id": "no-site", "title": "Shop C", "password": "Tulip-Anchor-Mosaic-4", "why": null },
+    { "id": "one-site-web", "title": "Post", "url": "https://post.example/login", "password": "Gravel-Lantern-Quince-8", "why": null },
+    { "id": "one-site-app", "title": "Post app", "url": "m.post.example", "password": "Gravel-Lantern-Quince-8", "why": null },
+    { "id": "nothing", "title": "A note", "password": "", "why": null }
+  ],
+  "checked": 17,
+  "reused": [["shop-a", "shop-b", "no-site"]]
+}

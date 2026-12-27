@@ -1,5 +1,7 @@
 package app.keyweb.autofill
 
+import app.keyweb.ui.KeywebTheme
+import androidx.activity.compose.setContent
 import android.app.Activity
 import android.content.Intent
 import android.os.Build
@@ -18,6 +20,7 @@ import app.keyweb.data.UnlockResult
 import app.keyweb.data.VaultDatabase
 import app.keyweb.data.VaultKeystore
 import app.keyweb.data.VaultUnlock
+import app.keyweb.data.unlockedCipher
 import app.keyweb.vault.Fields
 import app.keyweb.vault.ItemRecord
 import app.keyweb.vault.field
@@ -59,42 +62,65 @@ class AutofillUnlockActivity : FragmentActivity() {
                 return@launch
             }
 
-            val matches = runCatching { matchingItems() }.getOrDefault(emptyList())
-            if (matches.isEmpty()) {
+            val items = runCatching { savedItems() }.getOrNull()
+            if (items.isNullOrEmpty()) {
                 finish()
                 return@launch
             }
 
-            setResult(
-                Activity.RESULT_OK,
-                Intent().putExtra(
-                    AutofillManager.EXTRA_AUTHENTICATION_RESULT,
-                    response(matches, usernameId, passwordId),
-                ),
-            )
-            finish()
+            fun fill(chosen: List<ItemRecord>) {
+                setResult(
+                    Activity.RESULT_OK,
+                    Intent().putExtra(
+                        AutofillManager.EXTRA_AUTHENTICATION_RESULT,
+                        response(chosen, usernameId, passwordId),
+                    ),
+                )
+                finish()
+            }
+
+            val app = intent.getStringExtra(EXTRA_PACKAGE)
+            val domain = intent.getStringExtra(EXTRA_WEB_DOMAIN)
+            // The package name is only ever a guess, so it is not tried for a
+            // page that said which site it is.
+            val site = domain ?: Matching.domainGuessedFromPackage(app)
+            val matches = items.filter { Matching.urlMatches(it.field(Fields.URL), site) }
+
+            // Straight to the list for the ordinary case. Anything less certain
+            // is shown who is asking first: a password goes to whatever drew
+            // the form, and only the person can say whether that is right.
+            val certain = domain != null && Matching.isBrowser(app)
+            if (certain && matches.isNotEmpty()) {
+                fill(matches)
+                return@launch
+            }
+            setContent {
+                KeywebTheme {
+                    CredentialChooser(
+                        asking = site ?: app ?: "this app",
+                        doubt = when {
+                            certain -> null
+                            domain != null ->
+                                "${app ?: "An app"} is asking, and says it is showing $domain. " +
+                                    "It isn't a browser Keyweb knows, so that could be anybody. " +
+                                    "If you didn't expect it, close this."
+                            else -> GOING_BY_NAME
+                        },
+                        items = matches,
+                        everything = items,
+                        onPick = { fill(listOf(it)) },
+                        onCancel = ::finish,
+                    )
+                }
+            }
         }
     }
 
-    /**
-     * The saved passwords that belong to whatever asked.
-     *
-     * By URL first, which is the only signal that is actually evidence. The
-     * package-name guess is a fallback and is used only when the URL match
-     * found nothing, so a browser request never falls back to it.
-     */
-    private suspend fun matchingItems(): List<ItemRecord> = withContext(Dispatchers.IO) {
+    private suspend fun savedItems(): List<ItemRecord> = withContext(Dispatchers.IO) {
         if (!VaultKeystore.exists()) return@withContext emptyList()
         val database = VaultDatabase.open(applicationContext)
-        val storage = RoomVaultStorage(database.dao(), VaultKeystore.cipher())
-        val items = visibleItems(storage.readState())
-
-        val domain = intent.getStringExtra(EXTRA_WEB_DOMAIN)
-        val byUrl = items.filter { Matching.urlMatches(it.field(Fields.URL), domain) }
-        if (byUrl.isNotEmpty() || domain != null) return@withContext byUrl
-
-        val guessed = Matching.domainGuessedFromPackage(intent.getStringExtra(EXTRA_PACKAGE))
-        items.filter { Matching.urlMatches(it.field(Fields.URL), guessed) }
+        val storage = RoomVaultStorage(database.dao(), unlockedCipher(database.dao()))
+        visibleItems(storage.readForFilling())
     }
 
     private fun response(

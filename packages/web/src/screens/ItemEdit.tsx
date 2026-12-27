@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  attachmentsOf,
   fieldLabel,
   folderPath,
   storedFieldName,
@@ -15,7 +16,9 @@ import {
 } from "@keyweb/vault-core";
 import { Generator } from "./Generator";
 import { Disclosure } from "../ui/Disclosure";
+import { FilePicker } from "../ui/FilePicker";
 import { BackIcon } from "../ui/icons";
+import { humanSize } from "../vault/attachments";
 
 
 export function ItemEdit({
@@ -29,6 +32,7 @@ export function ItemEdit({
   onSaveRules,
   onRulesUsed,
   readOnlyKeyrings,
+  onError,
 }: {
   item: ItemRecord | null;
   state: VaultState;
@@ -51,7 +55,9 @@ export function ItemEdit({
     itemId?: string;
     keyringId: string;
     fields: Partial<Record<ItemField, string>>;
+    files: File[];
   }) => Promise<void>;
+  onError: (message: string) => void;
 }) {
   const [title, setTitle] = useState(item ? (itemField(item, "title") ?? "") : "");
   const [username, setUsername] = useState(item ? (itemField(item, "username") ?? "") : "");
@@ -83,6 +89,9 @@ export function ItemEdit({
    */
   const [folder, setFolder] = useState(item ? folderPath(item, state).join(" / ") : "");
   const [extras, setExtras] = useState<EditableField[]>(() => editableFields(item));
+  /** Files picked here, which go in with everything else when it is saved. */
+  const [files, setFiles] = useState<File[]>([]);
+  const already = item ? attachmentsOf(item) : [];
   const [saving, setSaving] = useState(false);
   /**
    * Where a generated password is about to go: the password, or a custom field
@@ -168,6 +177,7 @@ export function ItemEdit({
             .join(" / "),
           ...customFields(item, extras),
         },
+        files,
       });
     } finally {
       setSaving(false);
@@ -250,6 +260,43 @@ export function ItemEdit({
           />
         </div>
       </label>
+
+      {(already.length > 0 || files.length > 0) && (
+        <div className="field">
+          <span>Files</span>
+          <div className="files">
+            {already.map((file) => (
+              <div key={file.blobId} className="file-row">
+                <span className="rowtext" style={{ flex: 1 }}>
+                  <b>{file.name}</b>
+                </span>
+              </div>
+            ))}
+            {files.map((file, index) => (
+              <div key={`${file.name}-${index}`} className="file-row">
+                <span className="rowtext" style={{ flex: 1 }}>
+                  <b>{file.name}</b>
+                  <span>{humanSize(file.size)} · added when you save</span>
+                </span>
+                <button
+                  type="button"
+                  className="iconbtn"
+                  aria-label={`Don't add ${file.name}`}
+                  onClick={() => setFiles((all) => all.filter((_, i) => i !== index))}
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      <FilePicker
+        label={already.length + files.length > 0 ? "Attach more files" : "Attach files"}
+        disabled={saving}
+        onError={onError}
+        onPick={(picked) => setFiles((all) => [...all, ...picked])}
+      />
 
       <label className="field">
         <span>Which keyring?</span>

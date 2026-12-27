@@ -26,14 +26,30 @@ private fun mergeItem(a: ItemRecord, b: ItemRecord): ItemRecord {
             )
         }
     }
+    /*
+     * A purge has to survive meeting a device that has not heard about it.
+     *
+     * That device still holds the password, so its copy loses to the blanks
+     * and was archived above as a superseded value like any other. The next
+     * thing it published then carried the password straight back into the file
+     * it had been taken out of, in the history, for everybody on that keyring
+     * to read. A file's bytes came back the same way.
+     */
     return ItemRecord(
         id = a.id,
         keyring = pickReg(a.keyring, b.keyring) ?: a.keyring,
         deleted = pickReg(a.deleted, b.deleted) ?: a.deleted,
         fields = fields,
         history = history,
-    )
+        forgotten = (a.forgotten.keys + b.forgotten.keys).associateWith { name ->
+            maxOf(a.forgotten[name] ?: "", b.forgotten[name] ?: "")
+        },
+    ).withoutForgotten().withoutPurgedHistory()
 }
+
+/** A purged record keeps nothing, whoever wrote it. */
+private fun ItemRecord.withoutPurgedHistory(): ItemRecord =
+    if (history.isNotEmpty() && isEmptied()) copy(history = emptyList()) else this
 
 private fun mergeKeyring(a: KeyringRecord, b: KeyringRecord): KeyringRecord =
     KeyringRecord(
@@ -63,8 +79,8 @@ fun mergeVaults(a: VaultState, b: VaultState): VaultState {
             val right = b.items[id]
             val merged = when {
                 left != null && right != null -> mergeItem(left, right)
-                left != null -> left
-                right != null -> right
+                left != null -> left.withoutPurgedHistory()
+                right != null -> right.withoutPurgedHistory()
                 else -> null
             }
             merged?.let { put(id, it) }

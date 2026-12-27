@@ -25,15 +25,21 @@ const val VAULT_DOCUMENT = ""
  *    writes the result. It must never be a blind assignment: an edit committed
  *    while a sync was in flight lives only in local state, and overwriting
  *    instead of joining is exactly how a saved password silently disappears.
+ *
+ *  - [commit] joins too, and for the same reason. The state it is given was
+ *    worked out from a read made a moment earlier, and a sync or another tap
+ *    may have written since. Storing it as it stands took their work off this
+ *    device, and with no backup set up nothing ever put it back.
  */
 interface VaultStorage {
     suspend fun readState(documentId: String = VAULT_DOCUMENT): VaultState
 
-    /** Atomic: persist [nextState] and append [op] to the outbox together. */
-    suspend fun commit(op: VaultOp, nextState: VaultState)
+    /** Atomic: join [nextState] in and append [op] to the outbox together. Returns what is stored. */
+    suspend fun commit(op: VaultOp, nextState: VaultState): VaultState
 
     /**
-     * Atomic: persist [nextState] and append every op in [ops] together.
+     * Atomic: join [nextState] in and append every op in [ops] together.
+     * Returns what is stored, which may hold more than [nextState] did.
      *
      * The whole point is that it is one write. Committing a bulk change an op
      * at a time re-encrypts the entire vault per op, which is what made
@@ -43,7 +49,7 @@ interface VaultStorage {
         ops: List<VaultOp>,
         nextState: VaultState,
         documentId: String = VAULT_DOCUMENT,
-    )
+    ): VaultState
 
     /** Atomic: join [incoming] into the current state and return the result. */
     suspend fun applyRemote(incoming: VaultState, documentId: String = VAULT_DOCUMENT): VaultState
@@ -204,18 +210,16 @@ class MemoryVaultStorage : VaultStorage {
     override suspend fun readState(documentId: String): VaultState =
         states[documentId] ?: emptyVault()
 
-    override suspend fun commit(op: VaultOp, nextState: VaultState) {
-        states[VAULT_DOCUMENT] = nextState
-        outboxFor(VAULT_DOCUMENT) += op
-    }
+    override suspend fun commit(op: VaultOp, nextState: VaultState): VaultState =
+        commitAll(listOf(op), nextState, VAULT_DOCUMENT)
 
     override suspend fun commitAll(
         ops: List<VaultOp>,
         nextState: VaultState,
         documentId: String,
-    ) {
-        states[documentId] = nextState
+    ): VaultState {
         outboxFor(documentId) += ops
+        return applyRemote(nextState, documentId)
     }
 
     override suspend fun applyRemote(incoming: VaultState, documentId: String): VaultState {

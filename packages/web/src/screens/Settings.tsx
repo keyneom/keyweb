@@ -127,6 +127,8 @@ export function Settings({
   onBack,
   onImport,
   onScanCodes,
+  onCheck,
+  onDeleted,
   onLock,
   describeBackupFile,
   backupFiles,
@@ -148,6 +150,8 @@ export function Settings({
   onBack: () => void;
   onImport: () => void;
   onScanCodes: () => void;
+  onCheck: () => void;
+  onDeleted: () => void;
   onLock: () => void;
   lockAfter: LockAfter;
   onLockAfter: (value: LockAfter) => void;
@@ -227,6 +231,23 @@ export function Settings({
           onAdopt={onAdoptRecoveryCode}
         />
       )}
+
+      <fieldset style={{ border: 0, padding: 0, margin: "0 0 1.75rem" }}>
+        <legend style={{ fontWeight: 650, fontSize: "0.95em", padding: 0, marginBottom: "0.15rem" }}>
+          Look after your passwords
+        </legend>
+        <p style={{ color: "var(--muted)", fontSize: "0.86em", margin: "0 0 0.7rem" }}>
+          Find the ones worth changing, or get back one you deleted.
+        </p>
+        <div className="stack">
+          <button type="button" className="btn sec big" onClick={onCheck}>
+            Check my passwords
+          </button>
+          <button type="button" className="btn sec big" onClick={onDeleted}>
+            Recently deleted
+          </button>
+        </div>
+      </fieldset>
 
       <fieldset style={{ border: 0, padding: 0, margin: "0 0 1.75rem" }}>
         <legend style={{ fontWeight: 650, fontSize: "0.95em", padding: 0, marginBottom: "0.15rem" }}>

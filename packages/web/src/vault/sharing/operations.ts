@@ -1,3 +1,4 @@
+import { SyncKitError } from "@keyneom/sync-kit/core";
 import type {
   SharedBackupParticipantV1,
   SharingInvitationV1,
@@ -6,7 +7,15 @@ import type {
 } from "@keyneom/sync-kit/sharing";
 import { sharingKeyFingerprint } from "@keyneom/sync-kit/sharing/web-crypto";
 import type { SharingDatasetFileV1 } from "@keyneom/sync-kit/sharing";
-import { datasetOf, VAULT_DOCUMENT, type VaultState, type VaultSync } from "@keyweb/vault-core";
+import {
+  boundDatasets,
+  datasetOf,
+  holdsEarlier,
+  remembersForgotten,
+  VAULT_DOCUMENT,
+  type VaultState,
+  type VaultSync,
+} from "@keyweb/vault-core";
 import { INDEX_DATASET_ID, type SharingController } from "./controller";
 import {
   protectWithRecoveryCode,
@@ -105,6 +114,8 @@ export interface ShareStore {
 
 const PENDING_KEY = "sharing:pending-invites";
 const JOINED_KEY = "sharing:joined-datasets";
+/** Set once this device has looked for shared keyrings its list doesn't have. */
+const LOOKED_KEY = "sharing:looked-for-shares";
 const MEMBER_EMAILS_KEY = "sharing:member-emails";
 const ROLES_KEY = "sharing:roles";
 /**
@@ -311,14 +322,100 @@ export class KeywebSharing {
     const unbound = Object.values(state.keyrings).filter(
       (ring) => !ring.deleted.value && !datasetOf(ring),
     );
+    await this.#finishOwnFiles();
     const made: string[] = [];
     for (const ring of unbound) {
-      made.push(await this.#ensureDataset(ring.id));
+      // Only you can read a file made here, so earlier passwords go with it.
+      made.push(await this.#ensureDataset(ring.id, { keepHistory: true }));
     }
     return made;
   }
 
-  async #ensureDataset(keyringId: string): Promise<string> {
+  /**
+   * Send the files that were promised and never made.
+   *
+   * A keyring is given its file's id first and the file second, and losing the
+   * connection in between left it with an id and no file. It has an id, so
+   * nothing tried again: its passwords stayed on this device, "still to back
+   * up", and on every other device it was a name with nothing in it.
+   *
+   * Known by this device holding the passwords and never having seen the file,
+   * which is true of nobody else's keyring.
+   */
+  async #finishOwnFiles(): Promise<void> {
+    const vault = await this.#sync.documentState(VAULT_DOCUMENT);
+    const waiting = new Set(await this.#sync.notArrived());
+    const roles = await this.#roles();
+    for (const { keyringId, datasetId } of boundDatasets(vault)) {
+      const role = roles[datasetId];
+      if (waiting.has(keyringId) || (role && role !== "owner")) continue;
+      if (await this.#seen(datasetId)) continue;
+      try {
+        await this.#ensurePublished(datasetId);
+        await this.#rememberRole(datasetId, "owner");
+      } catch {
+        // Offline again, or it turned out to be somebody else's.
+      }
+    }
+  }
+
+  /** Has this device ever opened or made this file? */
+  async #seen(datasetId: string): Promise<boolean> {
+    try {
+      await this.#controller.getDatasetTrust(datasetId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Look, once per device, for keyrings shared with you that the list lacks.
+   *
+   * The list is kept in your backup, and a keyring joined on a device that was
+   * lost before its next backup was never on it. The file is still shared with
+   * you and still opens with your key, so it is picked up as if the link had
+   * just been answered.
+   *
+   * One you removed is not brought back, and nor is one of your own: a file of
+   * yours that no keyring points at is one you stopped using.
+   */
+  async findSharedWithMe(): Promise<void> {
+    if (await this.#store.readMeta(LOOKED_KEY)) return;
+    const mine = (await this.#identity.getOrCreate()).publicKey.keyId;
+    const vault = await this.#sync.documentState(VAULT_DOCUMENT);
+    const joined = await this.#joined();
+    const known = new Set<string | null>([
+      INDEX_DATASET_ID,
+      ...Object.values(vault.keyrings).map((ring) => datasetOf(ring)),
+      ...joined.map((entry) => entry.datasetId),
+    ]);
+    let sure = true;
+    for (const { datasetId } of await this.#controller.listDatasets()) {
+      if (known.has(datasetId)) continue;
+      try {
+        const { value } = await this.#controller.adoptDataset(datasetId);
+        const keyring = Object.values(value.keyrings).find((ring) => !ring.deleted.value);
+        const { participants } = await this.#controller.getDatasetParticipants(datasetId);
+        const role = participants.find((participant) => participant.keyId === mine)?.role;
+        if (!keyring || !role || role === "owner") continue;
+        if (vault.keyrings[keyring.id]?.deleted.value) continue;
+        joined.push({ datasetId, label: keyring.name.value, role });
+      } catch (cause) {
+        // Not opening with your key is an answer. Not being reached isn't.
+        if (!(cause instanceof SyncKitError) || cause.code === "provider" || cause.status) {
+          sure = false;
+        }
+      }
+    }
+    await this.#store.writeMeta(JOINED_KEY, joined);
+    if (sure) await this.#store.writeMeta(LOOKED_KEY, true);
+  }
+
+  async #ensureDataset(
+    keyringId: string,
+    options: { keepHistory?: boolean } = {},
+  ): Promise<string> {
     const state = await this.#sync.state();
     const existing = datasetOf(state.keyrings[keyringId]);
     if (existing) {
@@ -329,7 +426,7 @@ export class KeywebSharing {
     // A fresh id every time, never reused. Re-binding to a retired dataset
     // would resurrect whatever it still held, deleted passwords included.
     const datasetId = `keyweb-${crypto.randomUUID()}`;
-    await this.#sync.bindKeyring(keyringId, datasetId);
+    await this.#sync.bindKeyring(keyringId, datasetId, undefined, options);
     await this.#ensurePublished(datasetId);
     // We made it, so we own it. Recorded here so the keyring is never treated
     // as read-only in the window before anybody asks Drive who has access.
@@ -344,7 +441,14 @@ export class KeywebSharing {
     } catch (cause) {
       if (!isMissing(cause)) throw cause;
     }
-    await this.#controller.createDataset(datasetId, await this.#sync.documentState(datasetId));
+    // A file is only ever made from passwords this device has. One it is still
+    // waiting for exists somewhere, and an empty one made here would be found
+    // first from then on and hide it.
+    const held = await this.#sync.documentState(datasetId);
+    if (Object.keys(held.keyrings).length === 0) {
+      throw new Error("That keyring's passwords haven't reached this device yet.");
+    }
+    await this.#controller.createDataset(datasetId, held);
   }
 
   // ---- The recipient's half ----
@@ -438,6 +542,9 @@ export class KeywebSharing {
       );
     }
 
+    await this.#leaveOnlyWhatIsListed(
+      invite.invitation.requestedGrants.map((grant) => grant.datasetId),
+    );
     const results = await this.#controller.acceptKeyResponseFromPayload({
       invitation: invite.invitation,
       response,
@@ -465,6 +572,31 @@ export class KeywebSharing {
       keyId: response.keyId,
       fingerprint: sharingKeyFingerprint(response.keyId),
     };
+  }
+
+  /**
+   * Take earlier and deleted passwords out of files somebody is being let into.
+   *
+   * Done here rather than when the link is made, because an invitation nobody
+   * answers should cost nothing, and because this is the last moment at which
+   * they still can't read the file. What the file holds is looked at again
+   * afterwards: a save can be refused or lost to the network, and giving them
+   * a key to it regardless is the one mistake that can't be taken back. Older
+   * copies of the file stay shut to them, since each save has its own key.
+   */
+  async #leaveOnlyWhatIsListed(datasetIds: string[]): Promise<void> {
+    await this.#sync.sync();
+    await this.#sync.forgetEarlier(datasetIds);
+    await this.#sync.sync();
+    for (const datasetId of datasetIds) {
+      const { value } = await this.#controller.adoptDataset(datasetId);
+      const known = await this.#sync.documentState(datasetId);
+      if (remembersForgotten(value, known) || holdsEarlier(value)) {
+        throw new Error(
+          "Keyweb couldn't take the old passwords out of that keyring yet, so nobody was let in. Check your connection and open their reply again.",
+        );
+      }
+    }
   }
 
   /**
@@ -679,6 +811,54 @@ export class KeywebSharing {
       if ((role && role !== "owner") || withOthers.has(datasetId)) shared.add(keyring.id);
     }
     return shared;
+  }
+
+  /**
+   * Ask each keyring's own file who can read it.
+   *
+   * Accepting somebody's reply is recorded on the device that accepted it, and
+   * nowhere else. So a keyring shared from the laptop looked private on the
+   * phone, indefinitely. The file lists everyone its key is wrapped to, and
+   * that is the same answer whichever device asks.
+   *
+   * One request per keyring, so not on every sync. Returns false when any of
+   * them could not be read, in which case what was known before still stands.
+   */
+  async refreshShared(): Promise<boolean> {
+    const identity = await this.#identity.getOrCreate();
+    const state = await this.#sync.state();
+    const known = new Set(await this.#sharedDatasets());
+    let complete = true;
+    for (const keyring of Object.values(state.keyrings)) {
+      const datasetId = datasetOf(keyring);
+      if (keyring.deleted.value || !datasetId) continue;
+      try {
+        const { participants } = await this.#controller.getDatasetParticipants(datasetId);
+        const others = participants.some(
+          (participant) => participant.keyId !== identity.publicKey.keyId,
+        );
+        if (others) known.add(datasetId);
+        else known.delete(datasetId);
+        // What you may do with it was only written down where you joined. A
+        // device that doesn't know lets you edit a keyring you can only look
+        // at, and the change goes nowhere.
+        const you = participants.find(
+          (participant) => participant.keyId === identity.publicKey.keyId,
+        );
+        if (you) await this.#rememberRole(datasetId, you.role);
+      } catch {
+        complete = false;
+      }
+    }
+    await this.#store.writeMeta(SHARED_KEY, [...known]);
+    return complete;
+  }
+
+  /** Does this keyring's own file say that nobody else can open it? */
+  async onlyMe(datasetId: string): Promise<boolean> {
+    const identity = await this.#identity.getOrCreate();
+    const { participants } = await this.#controller.getDatasetParticipants(datasetId);
+    return participants.every((participant) => participant.keyId === identity.publicKey.keyId);
   }
 
   /** Nobody else holds this keyring's key any more. */

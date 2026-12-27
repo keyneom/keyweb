@@ -15,6 +15,8 @@ import {
 import { CodeLegend, CodeText } from "../ui/CodeText";
 import { Disclosure } from "../ui/Disclosure";
 import { OtpCode } from "../ui/OtpCode";
+import { FilePicker } from "../ui/FilePicker";
+import { ago } from "../ui/ago";
 import { attachmentUrl, humanSize, isViewableImage, revokeAttachmentUrl } from "../vault/attachments";
 import { BackIcon, CopyIcon, EyeIcon } from "../ui/icons";
 
@@ -60,7 +62,7 @@ export function ItemDetail({
   onDelete: () => void;
   onCopied: (message: string) => void;
   onOpenFile: (blobId: string) => void;
-  onAttach: (file: File) => Promise<void>;
+  onAttach: (files: File[]) => Promise<void>;
   onRemoveFile: (blobId: string) => Promise<void>;
   onRestore: (field: string, value: string) => void;
 }) {
@@ -237,7 +239,11 @@ export function ItemDetail({
             <p className="status" data-tone="attn">
               <span>
                 <b>Delete {title}?</b>
-                <em>This cannot be undone on this device, and it syncs.</em>
+                <em>
+                  You can bring it back from Settings, under Recently deleted.
+                  {attachmentsOf(item).length > 0 &&
+                    " The files on it are deleted for good, so save any you want first."}
+                </em>
               </span>
             </p>
             <button type="button" className="btn danger big" onClick={onDelete}>
@@ -293,7 +299,7 @@ function PastValues({
         return (
           <label className="field" key={key}>
             <span>
-              {value.label} — {whenChanged(value.atMs)}
+              {value.label} — changed {ago(value.atMs)}
             </span>
             <div className="box">
               {value.secret && !open ? (
@@ -332,27 +338,6 @@ function PastValues({
       })}
     </>
   );
-}
-
-/**
- * When a value was replaced, in words rather than a timestamp.
- *
- * An imported KeePass history can reach back a decade, and "2019-03-04
- * 10:00:00Z" is not how anybody remembers changing their bank password.
- */
-function whenChanged(atMs: number): string {
-  if (atMs <= 0) return "changed at some point";
-  const days = Math.floor((Date.now() - atMs) / 86_400_000);
-  if (days < 0) return "changed just now";
-  if (days === 0) return "changed today";
-  if (days === 1) return "changed yesterday";
-  if (days < 30) return `changed ${days} days ago`;
-  if (days < 365) {
-    const months = Math.floor(days / 30);
-    return `changed ${months} month${months === 1 ? "" : "s"} ago`;
-  }
-  const years = Math.floor(days / 365);
-  return `changed ${years} year${years === 1 ? "" : "s"} ago`;
 }
 
 /**
@@ -426,7 +411,7 @@ function Files({
   item: ItemRecord;
   state: VaultState;
   onOpen: (blobId: string) => void;
-  onAttach: (file: File) => Promise<void>;
+  onAttach: (files: File[]) => Promise<void>;
   onRemove: (blobId: string) => Promise<void>;
   onError: (message: string) => void;
 }) {
@@ -505,36 +490,21 @@ function Files({
         </label>
       )}
 
-      <label className="field">
-        <span>{files.length > 0 ? "Attach another file" : "Attach a file"}</span>
-        <div className="box">
-          <input
-            type="file"
-            disabled={busy}
-            onChange={async (event) => {
-              const file = event.target.files?.[0];
-              // Cleared straight away so picking the same file twice in a row
-              // still fires a change.
-              event.target.value = "";
-              if (!file) return;
-              setBusy(true);
-              try {
-                await onAttach(file);
-              } catch (cause) {
-                onError(
-                  cause instanceof Error ? cause.message : "Keyweb couldn't read that file.",
-                );
-              } finally {
-                setBusy(false);
-              }
-            }}
-          />
-        </div>
-        <span className="hint">
-          Scans, recovery-code sheets, key files. They are locked with everything else and go
-          wherever this keyring goes.
-        </span>
-      </label>
+      <FilePicker
+        label={files.length > 0 ? "Attach more files" : "Attach files"}
+        disabled={busy}
+        onError={onError}
+        onPick={async (picked) => {
+          setBusy(true);
+          try {
+            await onAttach(picked);
+          } catch (cause) {
+            onError(cause instanceof Error ? cause.message : "Keyweb couldn't read that file.");
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </>
   );
 }

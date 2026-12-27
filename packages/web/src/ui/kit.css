@@ -285,6 +285,7 @@
   background: var(--surface);
   padding: 0 0.9rem;
 }
+.field .box[data-over],
 .field .box:focus-within {
   border-color: var(--accent);
 }
@@ -427,6 +428,12 @@
   line-height: 1.5;
   margin: 0.6rem 0 0;
 }
+.section-title {
+  font-size: 1.05em;
+  font-weight: 650;
+  margin: 0 0 0.3rem;
+}
+
 .fineprint {
   color: var(--muted);
   font-size: 0.86em;

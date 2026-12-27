@@ -121,4 +121,14 @@ class MatchingTest {
         assertTrue(Matching.urlMatches("http://192.168.1.10:8080/", "192.168.1.10"))
         assertFalse(Matching.urlMatches("http://192.168.1.10/", "192.168.1.11"))
     }
+
+    /** Only a browser's word is taken for which site is asking. */
+    @Test
+    fun `an app that isn't a browser is not taken for one`() {
+        assertTrue(Matching.isBrowser("com.android.chrome"))
+        assertTrue(Matching.isBrowser("org.mozilla.firefox"))
+        assertFalse(Matching.isBrowser("com.android.chrome.evil"))
+        assertFalse(Matching.isBrowser("x.chase.com"))
+        assertFalse(Matching.isBrowser(null))
+    }
 }

@@ -103,17 +103,70 @@ fun FilesSection(
     }
 
     SecondaryButton(
-        if (files.isEmpty()) "Attach a file" else "Attach another file",
+        if (files.isEmpty()) "Attach files" else "Attach more files",
         onAttach,
     )
     Text(
-        "Scans, recovery-code sheets, key files. They are locked with everything else and go " +
-            "wherever this keyring goes.",
+        FILES_HINT,
         color = colors.muted,
         style = MaterialTheme.typography.bodyMedium,
         modifier = Modifier.padding(top = 6.dp, bottom = 12.dp),
     )
 }
+
+/** A file chosen on the edit form, which the vault does not have yet. */
+data class PickedFile(val uri: android.net.Uri, val name: String, val bytes: Long?)
+
+/** Files on the edit form: what is there already, and what saving will add. */
+@Composable
+fun PickedFilesSection(
+    already: List<Attachment>,
+    picked: List<PickedFile>,
+    onPick: () -> Unit,
+    onUnpick: (PickedFile) -> Unit,
+) {
+    val colors = LocalKeywebStatus.current
+    if (already.isNotEmpty() || picked.isNotEmpty()) {
+        Text("Files", style = MaterialTheme.typography.labelLarge)
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        ) {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                already.forEach { Text(it.name, Modifier.padding(vertical = 10.dp)) }
+                picked.forEach { file ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(file.name, style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                listOfNotNull(file.bytes?.let(::humanSize), "added when you save")
+                                    .joinToString(" · "),
+                                color = colors.muted,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                        TextButton(onClick = { onUnpick(file) }) { Text("Remove", color = colors.risk) }
+                    }
+                }
+            }
+        }
+    }
+    SecondaryButton(
+        if (already.isEmpty() && picked.isEmpty()) "Attach files" else "Attach more files",
+        onPick,
+    )
+    Text(
+        FILES_HINT,
+        color = colors.muted,
+        style = MaterialTheme.typography.bodyMedium,
+        modifier = Modifier.padding(top = 6.dp, bottom = 12.dp),
+    )
+}
+
+private const val FILES_HINT =
+    "Any kind of file, up to 10 MB each: scans, recovery-code sheets, key files. They are " +
+        "locked with everything else and go wherever this keyring goes."
 
 @Composable
 private fun FileRow(
@@ -181,7 +234,7 @@ private fun FileRow(
 /** Keeps a short label centred in the space a thumbnail would take. */
 private fun Modifier.wrapText(): Modifier = this.padding(top = 12.dp)
 
-private fun humanSize(bytes: Long): String = when {
+internal fun humanSize(bytes: Long): String = when {
     bytes < 1024 -> "$bytes bytes"
     bytes < 1024 * 1024 -> "${bytes / 1024} KB"
     else -> "%.1f MB".format(bytes / 1024.0 / 1024.0)

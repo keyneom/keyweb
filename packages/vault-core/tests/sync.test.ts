@@ -334,3 +334,39 @@ describe("storage contract", () => {
     expect(itemField(joined.items["local-only"]!, "password")).toBe("keep-me");
   });
 });
+
+/**
+ * A save works out the new state from a read, then stores it. Anything that
+ * landed in between used to be written over.
+ */
+describe("two things written at once", () => {
+  async function filled() {
+    const storage = new MemoryVaultStorage();
+    const remote = new FakeRemote();
+    const make = (node: string) =>
+      new VaultSync({ storage, remote, clock: createClock({ node }), newId: seqIds(node) });
+    const sync = make("A");
+    await sync.putKeyring({ keyringId: "ring", name: "Household" });
+    return { storage, sync, otherTab: make("B") };
+  }
+  const titles = async (storage: MemoryVaultStorage) =>
+    Object.keys((await storage.readState()).items).sort();
+
+  it("keeps both of two saves made together", async () => {
+    const { storage, sync } = await filled();
+    const put = (itemId: string) =>
+      sync.putItem({ itemId, keyringId: "ring", fields: { title: itemId } });
+    await Promise.all([put("one"), put("two"), put("three")]);
+    expect(await titles(storage)).toEqual(["one", "three", "two"]);
+  });
+
+  it("keeps what another tab saved, and shows it", async () => {
+    const { storage, sync, otherTab } = await filled();
+    const [, shown] = await Promise.all([
+      otherTab.putItem({ itemId: "theirs", keyringId: "ring", fields: { title: "theirs" } }),
+      sync.putItem({ itemId: "ours", keyringId: "ring", fields: { title: "ours" } }),
+    ]);
+    expect(await titles(storage)).toEqual(["ours", "theirs"]);
+    expect(Object.keys(shown.items).sort()).toEqual(["ours", "theirs"]);
+  });
+});

@@ -53,7 +53,7 @@ private val json = Json { ignoreUnknownKeys = true }
  * [merge] is what makes a shared keyring behave like the rest of the vault
  * rather than like a file two people overwrite in turn.
  */
-private object VaultStateCodec : SharedBackupControllerCodec<VaultState> {
+internal object VaultStateCodec : SharedBackupControllerCodec<VaultState> {
     override fun serialize(value: VaultState): JsonElement =
         json.encodeToJsonElement(VaultState.serializer(), value)
 
@@ -80,10 +80,9 @@ private object VaultStateCodec : SharedBackupControllerCodec<VaultState> {
 /**
  * Which Drive file each dataset is, and which revision was last verified.
  *
- * Persisted in the vault's own meta table rather than held in memory, because
- * re-deriving it means listing a folder that the *recipient* of a share cannot
- * list at all — they were given one file, not the folder around it. Losing this
- * would make a received keyring unreadable until it was joined again.
+ * Persisted in the vault's own meta table rather than held in memory: which
+ * file it is could be asked for again (see [ReachableFiles]), but the owner key
+ * trusted the first time must not change because the app was restarted.
  */
 class RoomSharedBackupRegistry(private val dao: VaultDao) : SharedBackupRegistry {
 
@@ -158,10 +157,13 @@ fun createKeywebSharingController(
     }
     return keywebSharingController(
         identity = { identity.getOrCreate() },
-        transport = GoogleDriveSharedBackupTransport(
-            appId = KEYWEB_APP_ID,
-            authorizationProvider = authorizationProvider,
-            folderName = SHARED_FOLDER_NAME,
+        transport = ReachableFiles(
+            GoogleDriveSharedBackupTransport(
+                appId = KEYWEB_APP_ID,
+                authorizationProvider = authorizationProvider,
+                folderName = SHARED_FOLDER_NAME,
+            ),
+            everything = { everyReachableFile(authorizationProvider.authorize()) },
         ),
         registry = registry,
     )
@@ -277,12 +279,18 @@ const val INDEX_DATASET_ID = "keyweb-index"
  */
 class IndexRemote(
     private val controller: SharedBackupController<VaultState>,
-    private val legacy: RemoteVaultStore?,
+    /**
+     * The old file, opened only if there turns out to be no index.
+     *
+     * Opening it can ask for a passkey. It used to be opened first, at every
+     * unlock, for a file that had not been needed since the first one.
+     */
+    private val legacy: suspend () -> RemoteVaultStore?,
 ) : RemoteVaultStore {
 
     override suspend fun read(): RemoteRevision? {
         readIndex()?.let { return it }
-        val old = legacy?.read() ?: return null
+        val old = legacy()?.read() ?: return null
         return try {
             val created = controller.createDataset(INDEX_DATASET_ID, old.state)
             RemoteRevision(created.value, created.revisionId)

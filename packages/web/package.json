@@ -14,6 +14,7 @@
     "fixture:sharing": "vite-node scripts/emit-sharing-identity-fixture.ts",
     "fixture:backup": "vite-node scripts/emit-backup-file-fixture.ts",
     "fixture:kdbx-rich": "vite-node scripts/emit-kdbx-rich-fixture.ts",
+    "fixture:kdbx-files": "vite-node scripts/emit-kdbx-files-fixture.ts",
     "fixture:kdbx-parity": "vite-node scripts/emit-kdbx-parity-fixture.ts"
   },
   "dependencies": {

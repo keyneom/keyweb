@@ -11,6 +11,7 @@ import {
   type VaultCipher,
 } from "@keyweb/vault-idb";
 import { createLocalCipher, unlockVault, type UnlockedVault } from "./crypto";
+import { SHARING_KEY, type SharingWrappingKey } from "./sharing/passkey";
 import {
   LOCAL_KEY_IDENTITY,
   LOCAL_KEY_PASSKEY,
@@ -47,6 +48,8 @@ export type OpenedVault = {
    * read once during the move off it. Null when the code opened the copy.
    */
   passkeyCipher: VaultCipher | null;
+  /** For an account with no sharing key yet, from the touch that opened this. */
+  sharing: SharingWrappingKey | null;
   /** You, when the code opened the copy — for the session it starts. */
   identity: WebCryptoSharingIdentity | null;
   lock: () => void;
@@ -62,7 +65,7 @@ type Deps = Where & {
 };
 
 /** The named values sealed by the vault key, re-sealed when it changes. */
-const SEALED_META = ["recovery-secret"];
+const SEALED_META = ["recovery-secret", SHARING_KEY];
 
 /**
  * Open with the passkey, moving a copy the passkey locked directly onto a key
@@ -80,13 +83,13 @@ export async function openWithPasskey(
 
   const wrapped = await peekMeta(LOCAL_KEY_PASSKEY, deps.factory, deps.name);
   if (wrapped) {
-    const { cipher: passkey, lock } = await unlock(wrapped);
+    const { cipher: passkey, lock, sharing = null } = await unlock(wrapped);
     const localKey = Uint8Array.from((await passkey.openOp(wrapped)) as unknown as number[]);
     const salt = await peekMeta(LOCAL_KEY_SALT, deps.factory, deps.name);
     if (!salt) throw new Error("This browser's vault is missing part of its lock.");
     const local = await createLocalCipher(localKey, Uint8Array.from(salt as number[]));
     const storage = await IndexedDbVaultStorage.open({ ...defined(where), cipher: local });
-    return { storage, cipher: local, localKey, passkeyCipher: passkey, identity: null, lock };
+    return { storage, cipher: local, localKey, passkeyCipher: passkey, sharing, identity: null, lock };
   }
 
   /*
@@ -102,7 +105,7 @@ export async function openWithPasskey(
   if (await peekMeta(LOCAL_KEY_SALT, deps.factory, deps.name)) throw new OpensWithCode();
 
   const sealed = deps.sealed ?? (await peekSealedState(deps.factory, deps.name));
-  const { cipher: passkey, lock } = await unlock(sealed);
+  const { cipher: passkey, lock, sharing = null } = await unlock(sealed);
   const storage = await IndexedDbVaultStorage.open({ ...defined(where), cipher: passkey });
   const random = deps.random ?? ((length: number) => crypto.getRandomValues(new Uint8Array(length)));
   const localKey = random(32);
@@ -115,7 +118,7 @@ export async function openWithPasskey(
       [LOCAL_KEY_SALT]: [...salt],
     },
   });
-  return { storage, cipher: local, localKey, passkeyCipher: passkey, identity: null, lock };
+  return { storage, cipher: local, localKey, passkeyCipher: passkey, sharing, identity: null, lock };
 }
 
 /** This browser's copy opens with the printed code only. */
@@ -172,7 +175,7 @@ export async function createWithCode(
       [RECOVERY_LOCK]: lock,
     },
   });
-  return { storage, cipher: local, localKey, passkeyCipher: null, identity, lock: () => undefined };
+  return { storage, cipher: local, localKey, passkeyCipher: null, sharing: null, identity, lock: () => undefined };
 }
 
 /** Can the printed code open this browser's copy without the network? */
@@ -206,7 +209,7 @@ export async function openWithCode(code: Uint8Array, where: Where = {}): Promise
   );
   const local = await createLocalCipher(localKey, Uint8Array.from(salt as number[]));
   const storage = await IndexedDbVaultStorage.open({ ...defined(where), cipher: local });
-  return { storage, cipher: local, localKey, passkeyCipher: null, identity, lock: () => undefined };
+  return { storage, cipher: local, localKey, passkeyCipher: null, sharing: null, identity, lock: () => undefined };
 }
 
 /**

@@ -16,9 +16,10 @@ import {
   keyringsOf,
   liveKeyrings,
   visibleItems,
+  type DeletedItem,
 } from "@keyweb/vault-core";
 import { IndexedDbVaultStorage, peekSealedState, type VaultCipher } from "@keyweb/vault-idb";
-import { createRecoveryCipher, passkeySupported } from "./crypto";
+import { createRecoveryCipher, passkeySupported, unlockAsYou } from "./crypto";
 import {
   codeCanOpen,
   createWithCode,
@@ -44,7 +45,10 @@ import {
   createKeywebSharingController,
   createSharingIdentity,
   KEYWEB_RECOVERY_APP_ID,
+  KEYWEB_SHARING_APP_ID,
+  opensWithPasskey,
   recoverSharingIdentityWithCode,
+  RememberedSharingKey,
   type RecoveryCoverage,
   sharingIdentityStore,
   unlockRecoveryIdentity,
@@ -219,6 +223,8 @@ export type VaultApi = {
     itemId?: string;
     keyringId: string;
     fields: Partial<Record<ItemField, string>>;
+    /** Files to put on it in the same write. */
+    files?: readonly File[];
   }): Promise<{ itemId: string; keyringId: string; keyringName: string }>;
   deleteItem(itemId: string): Promise<void>;
   /** Write scanned second-factor codes where their plans say they go. */
@@ -229,11 +235,16 @@ export type VaultApi = {
   moveItem(itemId: string, keyringId: string): Promise<void>;
   deleteItems(itemIds: string[]): Promise<void>;
   moveItems(itemIds: string[], keyringId: string): Promise<void>;
-  /** Deletes the keyring *and* the passwords in it. */
+  /** What was deleted and can still be brought back, latest first. */
+  deletedPasswords(): Promise<DeletedItem[]>;
+  bringBack(itemId: string, keyringId: string): Promise<VaultState>;
+  /** Empties them, here and in the backup. Nothing brings them back after this. */
+  forgetDeleted(itemIds: string[]): Promise<void>;
+  /** Deletes the keyring *and* the passwords in it, or leaves it if it is shared. */
   deleteKeyring(keyringId: string): Promise<void>;
   addKeyring(name: string): Promise<string>;
-  /** Attach a file to a password. Throws `FileTooBig` past the size ceiling. */
-  attachFile(itemId: string, file: File): Promise<void>;
+  /** Attach files to a password. All or none: throws if any of them can't be kept. */
+  attachFiles(itemId: string, files: readonly File[]): Promise<void>;
   /** Take a file off, and out of the vault if nothing else references it. */
   removeAttachment(itemId: string, blobId: string): Promise<void>;
   /** Copy a parsed KeePass file in. Returns how many entries landed. */
@@ -248,6 +259,8 @@ export type VaultApi = {
   sharing: SharingApi | null;
   /** Shares that cannot use the keyring id in the file. */
   blockedJoins: BlockedJoin[];
+  /** Keyrings on the list whose passwords have never reached this browser. */
+  notArrived: ReadonlySet<string>;
   /** File one of those under a fresh id, leaving the private keyring alone. */
   adoptBlockedJoin(datasetId: string): Promise<void>;
 };
@@ -348,6 +361,10 @@ export function useVault(): VaultApi {
   const [recoveryKeys, setRecoveryKeys] = useState<RecoveryKeys>(NO_RECOVERY_KEYS);
   /** When the recovery keys were last looked after, so a sync doesn't do it every time. */
   const recoveryCheckedRef = useRef(0);
+  /** When each keyring's file was last asked who can read it. */
+  const sharedCheckedRef = useRef(0);
+  /** The keyrings others can read, or null until their files have said so. */
+  const sharedRef = useRef<ReadonlySet<string> | null>(null);
   const syncRef = useRef<VaultSync | null>(null);
   const lockRef = useRef<(() => void) | null>(null);
   const storageRef = useRef<IndexedDbVaultStorage | null>(null);
@@ -361,6 +378,7 @@ export function useVault(): VaultApi {
   const recoveredIdentityRef = useRef<WebCryptoSharingIdentity | null>(null);
   const [sharing, setSharing] = useState<SharingApi | null>(null);
   const [blockedJoins, setBlockedJoins] = useState<BlockedJoin[]>([]);
+  const [notArrived, setNotArrived] = useState<ReadonlySet<string>>(new Set());
 
   useEffect(() => {
     let cancelled = false;
@@ -495,12 +513,42 @@ export function useVault(): VaultApi {
     }
   }, []);
 
+  /**
+   * Find out who can read each keyring, and put stray files back.
+   *
+   * After a sync, like the rest of the upkeep, because both need every
+   * keyring's file to be here. Quiet on failure for the same reason: it runs
+   * again after the next one. Returns whether anything on screen changed.
+   */
+  const tendKeyrings = useCallback(async (sync: VaultSync): Promise<boolean> => {
+    const engine = sharingRef.current;
+    if (!engine) return false;
+    try {
+      if (Date.now() - sharedCheckedRef.current > RECOVERY_KEYS_EVERY_MS) {
+        if (await engine.refreshShared()) sharedCheckedRef.current = Date.now();
+      }
+      const current = await sync.state();
+      const shared = await engine.sharedKeyrings(current);
+      if (sharedCheckedRef.current > 0) sharedRef.current = shared;
+      setSharedKeyrings(shared);
+      // Asking who can read a file also says what you may do with it.
+      setReadOnlyKeyrings(await engine.readOnlyKeyrings(current));
+      if (!(await sync.repairFiles(await engine.readOnlyKeyrings(current)))) return false;
+      await sync.sync();
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   /** Publish in the background; the UI already showed "Saved" from the commit. */
   const backgroundSync = useCallback(() => {
     const sync = syncRef.current;
     if (!sync || !BACKUP_CONFIGURED) return;
     void sync.sync().then(
-      async () => {
+      async (outcome) => {
+        const reached = outcome.status === "published" || outcome.status === "unchanged";
+        if (reached) await sharingRef.current?.findSharedWithMe().catch(() => undefined);
         let changed = await adoptShared();
         // Every keyring into a file of its own, after the sync rather than
         // before it, so a keyring another device already moved is seen as
@@ -511,16 +559,18 @@ export function useVault(): VaultApi {
         } catch {
           // Offline, or the sharing key is not unlocked yet.
         }
+        if (await tendKeyrings(sync)) changed = true;
         await protectThisCopy();
         if (Date.now() - recoveryCheckedRef.current > RECOVERY_KEYS_EVERY_MS) {
           await refreshRecoveryKeys().catch(() => undefined);
         }
         if (changed) setState(await sync.state());
+        if (reached) setNotArrived(new Set(await sync.notArrived()));
         setStatus({ ...sync.status() });
       },
       () => setStatus({ ...sync.status() }),
     );
-  }, [adoptShared, protectThisCopy, refreshRecoveryKeys]);
+  }, [adoptShared, protectThisCopy, refreshRecoveryKeys, tendKeyrings]);
 
   /** Shared tail of unlock and restore: start the engine on an opened copy. */
   const start = useCallback(
@@ -551,12 +601,14 @@ export function useVault(): VaultApi {
        * open the old file's recovery copy during the one-time move off it.
        */
       let recoveryCipher: VaultCipher | undefined;
+      let code: Uint8Array | null = null;
       if (BACKUP_CONFIGURED) {
         const storedSecret = await storage.readMeta("recovery-secret");
         if (storedSecret) {
           const raw = await cipher.openOp(storedSecret);
+          code = Uint8Array.from(raw as unknown as number[]);
           recoveryCipher = await createRecoveryCipher(
-            Uint8Array.from(raw as unknown as number[]),
+            code,
             await storage.readMeta("recovery-envelope"),
           );
         }
@@ -596,7 +648,12 @@ export function useVault(): VaultApi {
        * read every password and still not touch a shared keyring.
        */
       const identity = BACKUP_CONFIGURED
-        ? createSharingIdentity(recoveredIdentityRef.current)
+        ? createSharingIdentity({
+            recovered: recoveredIdentityRef.current,
+            remembered: new RememberedSharingKey(storage, cipher),
+            spare: opened.sharing,
+            code,
+          })
         : null;
       recoveredIdentityRef.current = null;
       identityRef.current = identity;
@@ -612,6 +669,8 @@ export function useVault(): VaultApi {
         storage,
         remote,
         clock,
+        isShared: (keyringId) => sharedRef.current?.has(keyringId) ?? true,
+        aloneOn: async (datasetId) => (await sharingRef.current?.onlyMe(datasetId)) ?? false,
         remoteFor: (documentId) => {
           if (!controller || documentId === "") return documentId === "" ? remote : null;
           const existing = datasetRemotes.get(documentId);
@@ -643,13 +702,13 @@ export function useVault(): VaultApi {
       // deleted started with nowhere to put anything, and every save from then
       // on aimed at a keyring that was not there.
       if (liveKeyrings(current).length === 0) {
-        current = await sync.putKeyring({ keyringId: "personal", name: "Just mine" });
+        current = await sync.ensureSomewhere();
       }
       setState(current);
       setStatus({ ...sync.status() });
       setPhase("ready");
       setFirstRun(false);
-      if (!seedFromRemote) backgroundSync();
+      backgroundSync();
     },
     [backgroundSync],
   );
@@ -812,6 +871,37 @@ export function useVault(): VaultApi {
         .then(setAccountContents)
         .catch(() => undefined);
       void listBackupFiles();
+
+      /*
+       * The index first, because that is where the vault is.
+       *
+       * Everything in the backup is wrapped to your sharing key, and that to a
+       * passkey you already have. One touch of it opens the key and gives this
+       * browser its own lock, so nothing here makes a passkey.
+       */
+      if (await probe.hasIndex()) {
+        if (await peekSealedState()) {
+          // This browser has a copy after all, and that already has a lock.
+          await start(await openWithPasskey(), false);
+          return;
+        }
+        const stored = await sharingIdentityStore().load(KEYWEB_SHARING_APP_ID);
+        const record = stored ? parseProtectedSharingIdentityV1(stored) : null;
+        if (!record || !opensWithPasskey(record)) {
+          setError(
+            "This backup opens with your recovery code. Enter it below — just this once. After " +
+              "that this browser unlocks with your face, fingerprint or PIN.",
+          );
+          setPhase("locked");
+          return;
+        }
+        const you = await unlockAsYou(record);
+        const opened = await openWithPasskey({ unlock: async () => you.vault });
+        await new RememberedSharingKey(opened.storage, opened.cipher).remember(you.sharing);
+        recoveredIdentityRef.current = you.identity;
+        await start(opened, true);
+        return;
+      }
 
       const sealed = await probe.fetchSealedState();
       if (!sealed) {
@@ -1105,8 +1195,11 @@ export function useVault(): VaultApi {
     identityRef.current = null;
     setSharing(null);
     setBlockedJoins([]);
+    setNotArrived(new Set());
     setRecoveryKeys(NO_RECOVERY_KEYS);
     recoveryCheckedRef.current = 0;
+    sharedCheckedRef.current = 0;
+    sharedRef.current = null;
     setState(emptyVault());
     setPhase("locked");
   }, []);
@@ -1125,8 +1218,11 @@ export function useVault(): VaultApi {
   const syncNow = useCallback(async () => {
     const sync = syncRef.current;
     if (!sync) return;
-    await sync.sync();
+    const outcome = await sync.sync();
     await adoptShared();
+    if (outcome.status === "published" || outcome.status === "unchanged") {
+      setNotArrived(new Set(await sync.notArrived()));
+    }
     setStatus({ ...sync.status() });
     setState(await sync.state());
   }, [adoptShared]);
@@ -1159,28 +1255,26 @@ export function useVault(): VaultApi {
       const sync = syncRef.current;
       if (!sync) throw new Error("Keyweb is locked. Unlock it and try saving again.");
 
+      // Read before anything is written, so a file that can't be stops the save
+      // with the form still open rather than leaving a password without it.
+      const files = await Promise.all((input.files ?? []).map(prepareFile));
       const before = await sync.state();
       const wanted = keyringsOf(before)[input.keyringId];
       const itemId = input.itemId ?? crypto.randomUUID();
       let keyringId = input.keyringId;
-      let next: VaultState;
+      const first: VaultOp[] = [];
 
-      if (wanted !== undefined && !wanted.deleted.value) {
-        next = await sync.putItem({ ...input, itemId });
-      } else {
-        const ops: VaultOp[] = [];
+      if (wanted === undefined || wanted.deleted.value) {
         // Never a keyring shared with this browser to look at: a save rescued
         // into one of those is a save the owner never accepts.
         const fallback = liveKeyrings(before).find((ring) => !readOnlyKeyrings.has(ring.id));
         keyringId = fallback?.id ?? crypto.randomUUID();
         if (!fallback) {
           const { opId, ts } = sync.stamp();
-          ops.push({ kind: "keyring.put", opId, ts, keyringId, name: "Just mine" });
+          first.push({ kind: "keyring.put", opId, ts, keyringId, name: "Just mine" });
         }
-        const { opId, ts } = sync.stamp();
-        ops.push({ kind: "item.put", opId, ts, itemId, keyringId, fields: input.fields });
-        next = await sync.commitAll(ops);
       }
+      const next = await sync.saveItem({ itemId, keyringId, fields: input.fields, files, first });
 
       refresh(next);
       backgroundSync();
@@ -1323,42 +1417,66 @@ export function useVault(): VaultApi {
    * One atomic write, so the vault is never left holding half of it — which
    * also removes the question of what an interrupted bulk delete leaves
    * behind, since it can no longer be interrupted partway.
+   *
+   * One that other people have is left instead. Its file is theirs too, and
+   * deleting what is in it would delete it for them.
    */
   const deleteKeyring = useCallback(
     async (keyringId: string) => {
       const sync = syncRef.current;
       if (!sync) return;
-      refresh(await sync.deleteKeyringWithItems(keyringId));
+      refresh(
+        sharedKeyrings.has(keyringId)
+          ? await sync.leaveKeyring(keyringId)
+          : await sync.deleteKeyringWithItems(keyringId),
+      );
+      backgroundSync();
+    },
+    [refresh, backgroundSync, sharedKeyrings],
+  );
+
+  const deletedPasswords = useCallback(
+    async (): Promise<DeletedItem[]> => (await syncRef.current?.deleted()) ?? [],
+    [],
+  );
+
+  const bringBack = useCallback(
+    async (itemId: string, keyringId: string) => {
+      const sync = syncRef.current;
+      if (!sync) throw new Error("Keyweb is locked. Open it and try again.");
+      const next = await sync.bringBack(itemId, keyringId);
+      refresh(next);
+      backgroundSync();
+      return next;
+    },
+    [refresh, backgroundSync],
+  );
+
+  const forgetDeleted = useCallback(
+    async (itemIds: string[]) => {
+      const sync = syncRef.current;
+      if (!sync) return;
+      refresh(await sync.forgetItems(itemIds));
       backgroundSync();
     },
     [refresh, backgroundSync],
   );
 
   /**
-   * Attach a file to a password.
+   * Attach files to a password.
    *
    * The keyring comes from the item rather than the caller, so a file always
    * lands in the same document as the password it belongs to — which is what
    * makes it travel when the keyring is shared.
    */
-  const attachFile = useCallback(
-    async (itemId: string, file: File) => {
+  const attachFiles = useCallback(
+    async (itemId: string, files: readonly File[]) => {
       const sync = syncRef.current;
       if (!sync) return;
-      const prepared = await prepareFile(file);
+      const prepared = await Promise.all(files.map(prepareFile));
       const keyringId = state.items[itemId]?.keyring.value;
       if (!keyringId) return;
-      refresh(
-        await sync.attachFile({
-          itemId,
-          keyringId,
-          blobId: prepared.blobId,
-          name: prepared.name,
-          type: prepared.type,
-          data: prepared.data,
-          bytes: prepared.bytes,
-        }),
-      );
+      refresh(await sync.saveItem({ itemId, keyringId, fields: {}, files: prepared }));
       backgroundSync();
     },
     [state.items, refresh, backgroundSync],
@@ -1501,14 +1619,18 @@ export function useVault(): VaultApi {
     deleteItems,
     moveItems,
     deleteKeyring,
+    deletedPasswords,
+    bringBack,
+    forgetDeleted,
     addKeyring,
     importKeePass,
-    attachFile,
+    attachFiles,
     removeAttachment,
     readOnlyKeyrings,
     sharedKeyrings,
     sharing,
     blockedJoins,
+    notArrived,
     adoptBlockedJoin,
   };
 }

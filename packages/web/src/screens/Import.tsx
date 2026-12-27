@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertIcon, BackIcon, CheckIcon, ShieldIcon } from "../ui/icons";
+import { humanSize } from "../vault/attachments";
 import {
   readKeePass,
   suggestedKeyringName,
@@ -26,7 +27,7 @@ type Stage =
       fileId?: string;
     }
   | { name: "preview"; preview: ImportPreview; label: string; fileId?: string }
-  | { name: "done"; count: number };
+  | { name: "done"; count: number; files: number };
 
 /**
  * Importing a KeePass or KeeWeb file.
@@ -172,7 +173,7 @@ export function Import({
     setBusy(true);
     try {
       const count = await onImport(stage.preview, destination);
-      setStage({ name: "done", count });
+      setStage({ name: "done", count, files: stage.preview.files.count });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Keyweb couldn't finish the import.");
     } finally {
@@ -204,7 +205,7 @@ export function Import({
         <>
           <p className="screen-sub">
             Keyweb can read a KeePass or KeeWeb file — the kind ending in <code>.kdbx</code>. Your
-            folders and tags come across with it.
+            folders, tags and attached files come across with it.
           </p>
 
           {sources.length > 0 && (
@@ -326,7 +327,11 @@ export function Import({
         <>
           <p className="screen-sub">
             Found <b>{stage.preview.entries.length} passwords</b> in{" "}
-            <b>{stage.preview.keyringNames.length} folders</b>. Nothing has been copied yet.
+            <b>
+              {stage.preview.keyringNames.length} folder
+              {stage.preview.keyringNames.length === 1 ? "" : "s"}
+            </b>
+            . Nothing has been copied yet.
           </p>
           <div className="list">
             {stage.preview.keyringNames.map((name) => {
@@ -347,8 +352,9 @@ export function Import({
           {stage.preview.ungrouped > 0 && ungrouped && (
             <div className="ungrouped">
               <h2 className="import-heading">
-                {stage.preview.ungrouped} password{stage.preview.ungrouped === 1 ? "" : "s"} aren't
-                in a folder
+                {stage.preview.ungrouped === 1
+                  ? "1 password isn't in a folder"
+                  : `${stage.preview.ungrouped} passwords aren't in a folder`}
               </h2>
               <p className="hint" style={{ margin: "0 0 0.75rem" }}>
                 In your KeePass file these sit loose at the top rather than inside a folder. Keyweb
@@ -400,6 +406,38 @@ export function Import({
             </p>
           )}
 
+          {stage.preview.files.count > 0 && (
+            <p className="screen-sub">
+              <b>
+                {stage.preview.files.count} attached file{stage.preview.files.count === 1 ? "" : "s"}
+              </b>{" "}
+              ({humanSize(stage.preview.files.bytes)}) {stage.preview.files.count === 1 ? "is" : "are"}{" "}
+              coming too.
+            </p>
+          )}
+
+          {/*
+            Said, because a file that quietly isn't there looks like one this
+            import lost. Nothing here is anybody's to fix; it is so the numbers
+            add up before the original is deleted.
+          */}
+          {stage.preview.unreadable.length > 0 && (
+            <p className="screen-sub">
+              Your KeePass file lists{" "}
+              {stage.preview.unreadable.map((file) => `${file.name} (on ${file.title})`).join(", ")},
+              but there is nothing in {stage.preview.unreadable.length === 1 ? "it" : "them"} to bring
+              across.
+            </p>
+          )}
+          {stage.preview.pastFiles > 0 && (
+            <p className="screen-sub">
+              {stage.preview.pastFiles === 1 ? "One file" : `${stage.preview.pastFiles} files`} you
+              took off a password in KeePass {stage.preview.pastFiles === 1 ? "is" : "are"} still in
+              its history there. {stage.preview.pastFiles === 1 ? "It stays" : "They stay"} behind, so
+              keep your original if you might want {stage.preview.pastFiles === 1 ? "it" : "them"}.
+            </p>
+          )}
+
           {/*
             A file too big to carry, named so the person can keep their
             original for it. Everything else comes across, so this is a
@@ -416,7 +454,7 @@ export function Import({
                 <em>
                   Everything else comes across, files included. Keep your original file for{" "}
                   {stage.preview.oversized
-                    .map((file) => `${file.name} (${megabytes(file.bytes)}, on ${file.title})`)
+                    .map((file) => `${file.name} (${humanSize(file.bytes)}, on ${file.title})`)
                     .join(", ")}
                   .
                 </em>
@@ -450,7 +488,11 @@ export function Import({
           <p className="status" data-tone="safe">
             <CheckIcon />
             <span>
-              <b>{stage.count} passwords are now in Keyweb.</b>
+              <b>
+                {stage.count} passwords
+                {stage.files > 0 && ` and ${stage.files} file${stage.files === 1 ? "" : "s"}`} are now
+                in Keyweb.
+              </b>
               <em>Your folders came across as keyrings. Your original file is untouched.</em>
             </span>
           </p>
@@ -465,9 +507,4 @@ export function Import({
       )}
     </>
   );
-}
-
-/** A size somebody can judge at a glance, rather than a byte count. */
-function megabytes(bytes: number): string {
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }

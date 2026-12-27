@@ -154,6 +154,17 @@ export type ImportPreview = {
   oversized: { title: string; name: string; bytes: number }[];
   /** How many earlier versions came across, for the preview to report. */
   versions: number;
+  /** How many files come across, and how much they come to. */
+  files: { count: number; bytes: number };
+  /**
+   * Files an entry lists whose contents are empty or not in the database.
+   *
+   * Nothing can be done about them here, and they used to be left out without
+   * a word — which looks exactly like an import that lost them.
+   */
+  unreadable: { title: string; name: string }[];
+  /** Files taken off an entry in KeePass, which it still keeps in an earlier version. */
+  pastFiles: number;
 };
 
 /**
@@ -267,7 +278,9 @@ export async function readKeePass(
 
   let db: kdbxweb.Kdbx;
   try {
-    db = await kdbxweb.Kdbx.load(bytes, credentials);
+    // The document is kept so that a file an entry lists, and the database does
+    // not contain, can be told apart from an entry with no file.
+    db = await kdbxweb.Kdbx.load(bytes, credentials, { preserveXml: true });
   } catch (cause) {
     const code = (cause as { code?: string })?.code;
     if (code === kdbxweb.Consts.ErrorCodes.InvalidKey) throw new WrongMasterPassword();
@@ -276,7 +289,7 @@ export async function readKeePass(
 
   const entries: ImportedEntry[] = [];
   const keyringNames: string[] = [];
-  const oversized: ImportPreview["oversized"] = [];
+  const pool = new FilePool(db.xml);
   let ungrouped = 0;
   let skipped = 0;
   let versionCount = 0;
@@ -295,7 +308,7 @@ export async function readKeePass(
 
     for (const entry of group.entries) {
       const fields = readFields(entry);
-      const files = await readAttachments(entry, oversized, fields.title ?? "Untitled");
+      const files = await pool.filesOn(entry, fields.title || "Untitled");
       const versions = readVersions(entry);
 
       // The only entry safe to leave behind is one with nothing in it. The
@@ -304,7 +317,7 @@ export async function readKeePass(
       // disappears from a vault somebody then deletes the original of.
       const empty =
         Object.values(fields).every((value) => !value) &&
-        files.length === 0 &&
+        pool.namesOn(entry).length === 0 &&
         versions.length === 0;
       if (empty) {
         skipped += 1;
@@ -344,7 +357,18 @@ export async function readKeePass(
 
   for (const group of db.groups) await walk(group, []);
 
-  return { entries, keyringNames, ungrouped, skipped, oversized, versions: versionCount };
+  const files = entries.flatMap((entry) => entry.attachments);
+  return {
+    entries,
+    keyringNames,
+    ungrouped,
+    skipped,
+    oversized: pool.oversized,
+    unreadable: pool.unreadable,
+    pastFiles: pool.past,
+    files: { count: files.length, bytes: files.reduce((sum, file) => sum + file.bytes, 0) },
+    versions: versionCount,
+  };
 }
 
 /**
@@ -426,30 +450,76 @@ function isProtected(value: unknown): boolean {
  */
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
-/** The files on an entry, with their bytes, content-addressed. */
-async function readAttachments(
-  entry: kdbxweb.KdbxEntry,
-  oversized: ImportPreview["oversized"],
-  title: string,
-): Promise<ImportedFile[]> {
-  const files: ImportedFile[] = [];
-  for (const [rawName, binary] of entry.binaries ?? []) {
-    const name = String(rawName);
-    const bytes = binaryBytes(binary);
-    if (!bytes) continue;
-    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
-      oversized.push({ title, name, bytes: bytes.byteLength });
-      continue;
+/** The files in one database, each made ready once however many entries point at it. */
+class FilePool {
+  readonly oversized: ImportPreview["oversized"] = [];
+  readonly unreadable: ImportPreview["unreadable"] = [];
+  /** Files only an earlier version of an entry has. */
+  past = 0;
+  readonly #ready = new Map<string, Pick<ImportedFile, "blobId" | "data" | "bytes">>();
+  readonly #listed = new Map<string, string[]>();
+
+  /**
+   * What each entry says it has attached, read from the document itself.
+   *
+   * kdbxweb leaves a file out when the entry points at something the database
+   * doesn't contain, so asking it which files there are cannot find one missing.
+   */
+  constructor(xml: Document | undefined) {
+    for (const entry of Array.from(xml?.getElementsByTagName("Entry") ?? [])) {
+      if (entry.parentNode?.nodeName === "History") continue;
+      const children = Array.from(entry.childNodes);
+      const uuid = children.find((node) => node.nodeName === "UUID")?.textContent?.trim();
+      const names = children
+        .filter((node) => node.nodeName === "Binary")
+        .map((node) =>
+          Array.from(node.childNodes).find((child) => child.nodeName === "Key")?.textContent?.trim(),
+        )
+        .filter((name): name is string => Boolean(name));
+      if (uuid && names.length > 0) this.#listed.set(uuid, names);
     }
-    files.push({
-      blobId: await blobIdFor(bytes),
-      name,
-      type: guessType(name),
-      data: base64(bytes),
-      bytes: bytes.byteLength,
-    });
   }
-  return files;
+
+  namesOn(entry: kdbxweb.KdbxEntry): string[] {
+    const known = [...entry.binaries.keys()].map(String);
+    const listed = this.#listed.get(entry.uuid.id) ?? [];
+    return [...known, ...listed.filter((name) => !entry.binaries.has(name))];
+  }
+
+  async filesOn(entry: kdbxweb.KdbxEntry, title: string): Promise<ImportedFile[]> {
+    const files: ImportedFile[] = [];
+    const here = new Set<string>();
+    for (const name of this.namesOn(entry)) {
+      const bytes = binaryBytes(entry.binaries.get(name));
+      if (!bytes?.byteLength) {
+        this.unreadable.push({ title, name });
+        continue;
+      }
+      const blobId = await blobIdFor(bytes);
+      here.add(blobId);
+      if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+        this.oversized.push({ title, name, bytes: bytes.byteLength });
+        continue;
+      }
+      const ready = this.#ready.get(blobId) ?? {
+        blobId,
+        data: base64(bytes),
+        bytes: bytes.byteLength,
+      };
+      this.#ready.set(blobId, ready);
+      files.push({ ...ready, name, type: guessType(name) });
+    }
+
+    const before = new Set<string>();
+    for (const version of entry.history ?? []) {
+      for (const [, binary] of version.binaries) {
+        const bytes = binaryBytes(binary);
+        if (bytes?.byteLength) before.add(await blobIdFor(bytes));
+      }
+    }
+    this.past += [...before].filter((blobId) => !here.has(blobId)).length;
+    return files;
+  }
 }
 
 /** kdbxweb hands back a protected value, a raw buffer, or a reference. */

@@ -109,11 +109,11 @@ describe("binding a keyring to its own document", () => {
       if (interrupted) throw new Error("crashed");
       seen.push(documentId);
       if (seen.length === 1) {
-        await original(ops, next, documentId);
+        const stored = await original(ops, next, documentId);
         interrupted = true;
-        return;
+        return stored;
       }
-      await original(ops, next, documentId);
+      return original(ops, next, documentId);
     };
 
     await expect(sync.bindKeyring("house", "ds-house")).rejects.toThrow("crashed");

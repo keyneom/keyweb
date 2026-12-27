@@ -25,8 +25,8 @@ import { sharingKeyFingerprint } from "@keyneom/sync-kit/sharing/web-crypto";
  * they receive can be proved to have come from you.
  *
  * ECDH and ECDSA on P-256, generated once and then never again. The private
- * keys are exported, wrapped with a key derived from the vault's recovery
- * secret, and only the wrapped form is ever stored. Unlocking re-imports them as
+ * keys are exported, wrapped once for the passkey and once for the printed
+ * code, and only the wrapped forms are ever stored. Unlocking re-imports them as
  * non-extractable, so after the first moment of their life they cannot leave
  * the browser even in principle.
  */
@@ -34,26 +34,12 @@ import { sharingKeyFingerprint } from "@keyneom/sync-kit/sharing/web-crypto";
 export const KEYWEB_SHARING_APP_ID = "keyweb";
 
 /**
- * The wrapping key comes from the recovery secret, not from the passkey.
+ * How the recovery secret opens an identity.
  *
- * The passkey is the obvious answer on the web and it is the wrong one,
- * because the phone does not have one. Keyweb on Android is locked by the
- * Android Keystore and a fingerprint; it opens the Drive backup through the
- * *recovery* envelope precisely because it cannot derive a WebAuthn PRF. An
- * identity wrapped by the browser's passkey would therefore be unreadable on
- * the phone — and a phone that cannot read it would make its own, which means
- * one person appearing as two participants and being unable to open the
- * keyrings they themselves shared.
- *
- * The recovery secret is the one secret both platforms genuinely hold: 160
- * random bits, minted once, stored sealed on each device and printed once on
- * paper. Deriving from it adds no exposure — anyone holding it can already
- * restore the entire vault — and it makes the identity the same on every
- * device the person owns, which is the whole requirement.
- *
- * The cost is honest and narrow: a browser that has the passkey but has never
- * been given the printed code can read and back up the vault, but cannot share
- * until the code is entered. That state already exists and is already surfaced.
+ * The ordinary lock is the passkey's, in `passkey.ts`. This is the other one:
+ * the lock the printed code opens, and what every record was wrapped with
+ * before both platforms could use a passkey. Those old records still exist and
+ * still have to open, so none of these names can change.
  */
 export const keywebSharingProfile = defineV1CompatibilityProfile({
   appId: "keyweb-sharing",
@@ -120,7 +106,38 @@ export async function unlockRecoveryIdentity(
 ): Promise<WebCryptoSharingIdentity | null> {
   const stored = await store.load(KEYWEB_RECOVERY_APP_ID);
   if (!stored) return null;
-  const record = parseProtectedSharingIdentityV1(stored);
+  return openWithCode(parseProtectedSharingIdentityV1(stored), code);
+}
+
+/**
+ * Open your sharing identity with the code this browser was given, asking nobody.
+ *
+ * A browser set up with the printed code is one whose passkey was lost, and
+ * the record in the account is still locked by that passkey. Without this it
+ * was open for the session that typed the code in, and every one after asked
+ * for a passkey that no longer exists.
+ *
+ * Null when the lock the code opens is for somebody you no longer are: a
+ * recovery on another device put a new key in the account.
+ */
+export async function identityFromKeptCode(
+  store: ProtectedSharingIdentityStore,
+  code: Uint8Array,
+): Promise<WebCryptoSharingIdentity | null> {
+  const stored = await store.load(KEYWEB_SHARING_APP_ID);
+  const mine = stored ? parseProtectedSharingIdentityV1(stored) : null;
+  // The first versions locked the everyday record with the code itself.
+  if (mine?.credentialId === RECOVERY_CREDENTIAL.credentialId) return openWithCode(mine, code);
+  const locked = await store.load(KEYWEB_RECOVERY_APP_ID);
+  const lock = locked ? parseProtectedSharingIdentityV1(locked) : null;
+  if (!lock || (mine && lock.publicKey.keyId !== mine.publicKey.keyId)) return null;
+  return openWithCode(lock, code);
+}
+
+async function openWithCode(
+  record: ProtectedSharingIdentityV1,
+  code: Uint8Array,
+): Promise<WebCryptoSharingIdentity> {
   const key = await deriveContentKey(
     keywebSharingProfile,
     code,
@@ -128,6 +145,11 @@ export async function unlockRecoveryIdentity(
     backend,
   );
   return unlockProtectedSharingIdentityV1(record, key);
+}
+
+/** Whether a passkey opens this record, rather than only the printed code. */
+export function opensWithPasskey(record: ProtectedSharingIdentityV1): boolean {
+  return record.credentialId !== RECOVERY_CREDENTIAL.credentialId;
 }
 
 export class SharingIdentityMissing extends Error {

@@ -111,6 +111,30 @@ object Matching {
     }
 
     /**
+     * Whether what this app says about which site it is showing can be believed.
+     *
+     * The site comes from the app, not from Android, and any app can say it is
+     * showing any site. A browser has no reason to lie about it. Anything else
+     * asking for a website's password gets a screen naming the app first.
+     *
+     * A browser missing from this list still works, with that one extra step.
+     */
+    fun isBrowser(packageName: String?): Boolean = packageName in BROWSERS
+
+    private val BROWSERS = setOf(
+        "com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.chrome.canary",
+        "org.chromium.chrome", "app.vanadium.browser", "org.cromite.cromite",
+        "org.mozilla.firefox", "org.mozilla.firefox_beta", "org.mozilla.fenix",
+        "org.mozilla.focus", "org.mozilla.klar", "org.torproject.torbrowser",
+        "org.ironfoxoss.ironfox",
+        "com.microsoft.emmx", "com.microsoft.emmx.beta",
+        "com.brave.browser", "com.brave.browser_beta", "com.brave.browser_nightly",
+        "com.opera.browser", "com.opera.mini.native", "com.opera.gx",
+        "com.sec.android.app.sbrowser", "com.sec.android.app.sbrowser.beta",
+        "com.vivaldi.browser", "com.duckduckgo.mobile.android", "com.ecosia.android",
+    )
+
+    /**
      * A last resort for native apps, which have a package name and no URL.
      *
      * `com.example.android` reversed is `android.example.com`, whose

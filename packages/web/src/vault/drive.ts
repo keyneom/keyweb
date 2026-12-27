@@ -11,6 +11,7 @@ import {
 } from "@keyweb/vault-core";
 import type { VaultCipher } from "@keyweb/vault-idb";
 import { authorizeGoogle } from "./googleAuth";
+import { INDEX_DATASET_ID } from "./sharing/controller";
 
 /**
  * Encrypted backup in the user's own Google Drive.
@@ -209,9 +210,11 @@ export type AccountContents = {
     /** When the vault last changed, from whichever copy is newer. */
     updatedAt: string | null;
     opensWithPasskey: boolean;
-    opensWithCode: boolean;
+    /** Null when it can't be told without opening it. */
+    opensWithCode: boolean | null;
   } | null;
-  sharedKeyrings: string[];
+  /** Every keyring's file the account can see, yours and those shared with you. */
+  keyrings: string[];
 };
 
 /** One candidate vault file, described without opening it. */
@@ -400,6 +403,25 @@ export class GoogleDriveRemote implements RemoteVaultStore {
     }
   }
 
+  /**
+   * Whether the vault lives in the index, where every device now keeps it.
+   *
+   * Only the old file used to be looked for when setting up a new browser, so
+   * an account whose backup was made after the index existed was told it had
+   * none.
+   */
+  async hasIndex(): Promise<boolean> {
+    const authorization = await this.#auth();
+    try {
+      const datasets = await listAccessibleSyncKitDatasets({ appId: "keyweb", authorization });
+      return datasets.some((dataset) => dataset.datasetId === INDEX_DATASET_ID);
+    } catch (cause) {
+      throw new RemoteUnavailableError(
+        cause instanceof Error ? cause.message : "Keyweb couldn't read your backup.",
+      );
+    }
+  }
+
   /** The recovery-code-sealed copy, for opening a backup without the passkey. */
   async fetchRecoverySealed(): Promise<unknown | null> {
     const authorization = await this.#auth();
@@ -436,12 +458,29 @@ export class GoogleDriveRemote implements RemoteVaultStore {
       authorization,
     }).catch(() => []);
 
+    // The index is the backup, once there is one. The old file stays where it
+    // was and is never written again, so its date would say the backup had
+    // stopped on the day it was replaced.
+    const index = shared.find((dataset) => dataset.datasetId === INDEX_DATASET_ID);
+    const keyrings = shared.filter((dataset) => dataset !== index).map((dataset) => dataset.name);
+    if (index) {
+      const updatedAt = shared
+        .map((dataset) => dataset.modifiedTime)
+        .filter((at): at is string => at !== undefined)
+        .sort()
+        .pop();
+      return {
+        backup: { updatedAt: updatedAt ?? null, opensWithPasskey: true, opensWithCode: null },
+        keyrings,
+      };
+    }
+
     const fileId = await this.#findFile(authorization);
-    if (!fileId) return { backup: null, sharedKeyrings: shared.map((d) => d.name) };
+    if (!fileId) return { backup: null, keyrings };
 
     const content = await this.#store.readText(fileId, authorization);
     const payload = content.trim() ? parsePayload(content) : null;
-    if (!payload) return { backup: null, sharedKeyrings: shared.map((d) => d.name) };
+    if (!payload) return { backup: null, keyrings };
 
     return {
       backup: {
@@ -455,7 +494,7 @@ export class GoogleDriveRemote implements RemoteVaultStore {
         opensWithPasskey: payload.passkey !== undefined,
         opensWithCode: payload.recovery !== undefined,
       },
-      sharedKeyrings: shared.map((dataset) => dataset.name),
+      keyrings,
     };
   }
 
