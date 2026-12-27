@@ -44,8 +44,8 @@ android {
         applicationId = "app.keyweb"
         minSdk = 26
         targetSdk = 35
-        versionCode = 51
-        versionName = "0.2.0-beta.39"
+        versionCode = 52
+        versionName = "0.2.0-beta.40"
     }
 
     signingConfigs {
